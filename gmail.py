@@ -31,6 +31,13 @@ REPLY_HEADERS = (
 GOOGLE_AUTH = re.compile(r"^\s*mx\.google\.com(?:\s+\d+)?\s*;", re.IGNORECASE)
 AUTH_METHOD = re.compile(r"^\s*(dmarc|dkim)\s*=\s*([a-z]+)\b", re.IGNORECASE)
 AUTH_PROPERTY = re.compile(r'\bheader\.(from|d|i)\s*=\s*(?:"([^"]+)"|([^\s;]+))', re.IGNORECASE)
+DOTMAIL_FOOTER = re.compile(
+    r"由 ChatGPT 中的个人助理 dot 发送。"
+    r"|Sent by (?:dot,? (?:your|the) personal assistant in ChatGPT"
+    r"|(?:your|the) personal assistant dot in ChatGPT)\.",
+    re.IGNORECASE,
+)
+GMAIL_QUOTE_HEADER = re.compile(r"On .+,.*<[^<>@\s]+@[^<>@\s]+> wrote:", re.IGNORECASE)
 
 
 def base64url(data):
@@ -221,12 +228,45 @@ def mime_text(message):
         text = content.decode(body.get_content_charset() or "utf-8", errors="replace")
     except LookupError:
         text = content.decode("utf-8", errors="replace")
+    has_gmail_quote = False
     if body.get_content_type() == "text/html":
         parser = HtmlText()
         parser.feed(text)
         parser.close()
-        return "".join(parser.parts).strip()
+        text = "".join(parser.parts).strip("\r\n")
+        has_gmail_quote = parser.has_gmail_quote
+    text = strip_dotmail_footer(text, has_gmail_quote)
     return text if text.strip() else ""
+
+
+def strip_dotmail_footer(text, has_gmail_quote):
+    lines = text.splitlines(keepends=True)
+    for marker in range(len(lines) - 1, -1, -1):
+        if not DOTMAIL_FOOTER.fullmatch(" ".join(lines[marker].split())):
+            continue
+
+        tail = [line.strip() for line in lines[marker + 1:] if line.strip()]
+        header_end = next((index for index, line in enumerate(tail) if line.startswith(">")), len(tail))
+        if tail and (
+            not GMAIL_QUOTE_HEADER.fullmatch(" ".join(tail[:header_end]))
+            or any(not line.startswith(">") for line in tail[header_end:])
+        ):
+            continue
+
+        divider = marker - 1
+        while divider >= 0 and not lines[divider].strip():
+            divider -= 1
+        if has_gmail_quote:
+            cut = marker
+        elif divider >= 0 and lines[divider].strip() == "---":
+            cut = divider
+        else:
+            continue
+        # Remove the blank separator line introduced by the footer, retaining the reply's formatting.
+        if cut and not lines[cut - 1].strip():
+            cut -= 1
+        return "".join(lines[:cut])
+    return text
 
 
 def mime_files(part):
@@ -251,24 +291,42 @@ class HtmlText(HTMLParser):
         "h1", "h2", "h3", "h4", "h5", "h6", "pre",
     }
     hidden = {"head", "style", "script", "template"}
+    quote_classes = {"gmail_quote_container", "gmail_quote", "gmail_attr"}
+    void_tags = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+                 "meta", "param", "source", "track", "wbr"}
 
     def __init__(self):
         super().__init__()
         self.parts = []
         self.skipping = []
+        self.has_gmail_quote = False
 
     def handle_starttag(self, tag, attrs):
+        if self.skipping:
+            if tag not in self.void_tags:
+                self.skipping.append(tag)
+            return
+        classes = (dict(attrs).get("class") or "").split()
+        if self.quote_classes.intersection(classes):
+            self.has_gmail_quote = True
+            if tag not in self.void_tags:
+                self.skipping.append(tag)
+            return
         if tag in self.hidden:
             self.skipping.append(tag)
-        if not self.skipping and tag in self.newlines:
+        elif tag == "hr":
+            self.parts.append("\n---\n")
+        elif tag in self.newlines:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
-        if self.skipping and tag == self.skipping[-1]:
-            self.skipping.pop()
-        if not self.skipping and tag in self.newlines and tag != "br":
+        if self.skipping:
+            if tag == self.skipping[-1]:
+                self.skipping.pop()
+            return
+        if tag in self.newlines and tag != "br":
             self.parts.append("\n")
-        if not self.skipping and tag in ("td", "th"):
+        if tag in ("td", "th"):
             self.parts.append(" ")
 
     def handle_data(self, data):
