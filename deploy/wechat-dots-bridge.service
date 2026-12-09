@@ -1,0 +1,22 @@
+[Unit]
+Description=WeChat and Dotmail bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=wechat-dots-bridge
+Group=wechat-dots-bridge
+WorkingDirectory=/opt/wechat-dots-bridge
+StateDirectory=wechat-dots-bridge
+StateDirectoryMode=0700
+LogsDirectory=wechat-dots-bridge
+LogsDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/wechat-dots-bridge/bridge.py --data-dir /var/lib/wechat-dots-bridge run
+StandardOutput=append:/var/log/wechat-dots-bridge/bridge.log
+StandardError=inherit
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target
