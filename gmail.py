@@ -37,7 +37,10 @@ DOTMAIL_FOOTER = re.compile(
     r"|(?:your|the) personal assistant dot in ChatGPT)\.",
     re.IGNORECASE,
 )
-GMAIL_QUOTE_HEADER = re.compile(r"On .+,.*<[^<>@\s]+@[^<>@\s]+> wrote:", re.IGNORECASE)
+QUOTE_MAILBOX = r"[^<>@\s]+@[^<>@\s]+"
+GMAIL_QUOTE_HEADER = re.compile(
+    rf"On .+,(?:.*<{QUOTE_MAILBOX}>| {QUOTE_MAILBOX}) wrote:", re.IGNORECASE,
+)
 
 
 def base64url(data):
