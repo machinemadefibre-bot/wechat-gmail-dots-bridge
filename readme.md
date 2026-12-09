@@ -1,5 +1,7 @@
 # wechat-dots-bridge
 
+稳定发行版 v1.0.1 使用 Python。[C 版源码和构建说明](c/README.md)可供验证。
+
 在个人微信 ClawBot 发文字或文件，由已授权的 Gmail 发给 Dots。同一条微信消息里的文件作为邮件附件。微信只收到 Dots 的原文和附件。
 
 ## 启动
