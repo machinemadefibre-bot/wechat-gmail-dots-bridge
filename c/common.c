@@ -372,6 +372,7 @@ static int request(HttpClient *client, const char *method, const char *url, stru
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_SHARE, client->share) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_CAINFO, client->ca_file) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "") != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method) != CURLE_OK)

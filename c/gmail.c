@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "bridge.h"
+#include "mailbox.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -732,6 +733,14 @@ static int message_identifier(Gmail *gmail, const char *id, Bytes *value)
     return append_format(value, "<%s@%s>", id, strrchr(gmail->account, '@') + 1);
 }
 
+int mail_message_identifier(const char *account, const char *task_id, Bytes *identifier)
+{
+    if (!mailbox_configured(account))
+        return -1;
+    Gmail view = {.account = (char *)account};
+    return message_identifier(&view, task_id, identifier);
+}
+
 static int append_date(Bytes *mail)
 {
     static const char *const weekdays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
@@ -1047,6 +1056,46 @@ static int read_mime_stream(void *context, size_t offset, void *buffer, size_t c
     return 0;
 }
 
+struct MailMime {
+    MimeStream stream;
+};
+
+MailMime *mail_mime_open(const char *account, const char *recipient, const char *task_id,
+                         const char *text, const StagedFile *files, size_t count,
+                         BridgeError *error)
+{
+    if (!mailbox_configured(account) || !mailbox_configured(recipient)) {
+        bridge_error(error, "MIME", 0, 0, "invalid outgoing mailbox");
+        return NULL;
+    }
+    MailMime *message = calloc(1, sizeof *message);
+    Gmail view = {.account = (char *)account, .dotmail = (char *)recipient};
+    if (!message || prepare_mime_stream(&view, task_id, text, files, count, &message->stream)) {
+        mail_mime_close(message);
+        bridge_error(error, "MIME", 0, 0, "cannot prepare outgoing message");
+        return NULL;
+    }
+    return message;
+}
+
+size_t mail_mime_length(const MailMime *message)
+{
+    return message->stream.length;
+}
+
+int mail_mime_read(void *message, size_t offset, void *output, size_t capacity,
+                    size_t *count, BridgeError *error)
+{
+    return read_mime_stream(&((MailMime *)message)->stream, offset, output, capacity, count, error);
+}
+
+void mail_mime_close(MailMime *message)
+{
+    if (message)
+        clear_mime_stream(&message->stream);
+    free(message);
+}
+
 int gmail_send_staged(Gmail *gmail, const char *task_id, const char *text,
                       const StagedFile *files, size_t count, char **sent_id, BridgeError *error)
 {
@@ -1278,29 +1327,23 @@ static AddressCount header_addresses(const json_object *headers, const char *nam
     return total;
 }
 
-static Span local_authentication_results(const json_object *headers)
+static Span authentication_results(const json_object *entry, const char *authserv_id)
 {
-    if (!json_object_is_type(headers, json_type_array))
+    if (!equal(json_string(entry, "name"), "Authentication-Results"))
         return span(NULL);
-    size_t count = json_object_array_length(headers);
-    for (size_t i = 0; i < count; i++) {
-        json_object *entry = json_object_array_get_idx(headers, i);
-        if (!equal(json_string(entry, "name"), "Authentication-Results"))
-            continue;
-        Span value = trim(span(json_string(entry, "value")));
-        if (!starts_with(value, "mx.google.com"))
-            continue;
-        advance(&value, strlen("mx.google.com"));
-        if (value.len && isspace((unsigned char)*value.data)) {
-            skip_cfws(&value);
-            while (value.len && isdigit((unsigned char)*value.data))
-                advance(&value, 1);
-            skip_cfws(&value);
-        }
-        if (value.len && *value.data == ';') {
+    Span value = trim(span(json_string(entry, "value")));
+    if (!starts_with(value, authserv_id))
+        return span(NULL);
+    advance(&value, strlen(authserv_id));
+    if (value.len && isspace((unsigned char)*value.data)) {
+        skip_cfws(&value);
+        while (value.len && isdigit((unsigned char)*value.data))
             advance(&value, 1);
-            return value;
-        }
+        skip_cfws(&value);
+    }
+    if (value.len && *value.data == ';') {
+        advance(&value, 1);
+        return value;
     }
     return span(NULL);
 }
@@ -1377,13 +1420,15 @@ static int authentic_dot_domain(Span results, const char *configured_domain)
     while (results.len) {
         Span item = next_auth_result(&results);
         Span method = auth_token(&item);
+        if (ends_with(method, "/1"))
+            method.len -= 2;
         int is_dmarc = span_equal(method, span("dmarc"));
         int is_dkim = span_equal(method, span("dkim"));
         if ((!is_dmarc && !is_dkim) || !consume_equal(&item))
             continue;
         Span status = auth_token(&item);
         if (is_dmarc && span_equal(status, span("fail")))
-            return 0;
+            return -1;
         if (!span_equal(status, span("pass")))
             continue;
         Span visible = span(NULL);
@@ -1412,6 +1457,50 @@ static int authentic_dot_domain(Span results, const char *configured_domain)
             dkim |= span_equal(signer.len ? signer : identity, domain);
     }
     return dmarc || dkim;
+}
+
+static int authenticated_domain(const json_object *headers, const char *authserv_id,
+                                  const char *configured_domain)
+{
+    if (!json_object_is_type(headers, json_type_array))
+        return 0;
+    int passed = 0;
+    size_t count = json_object_array_length(headers);
+    for (size_t i = 0; i < count; i++) {
+        const json_object *entry = json_object_array_get_idx(headers, i);
+        int result = authentic_dot_domain(authentication_results(entry, authserv_id), configured_domain);
+        if (result < 0)
+            return 0;
+        passed |= result;
+    }
+    return passed;
+}
+
+int mail_headers_authenticated(json_object *headers, const char *account,
+                                 const char *sender, const char *authserv_id)
+{
+    if (!mailbox_configured(account) || !mailbox_configured(sender) ||
+        !header_safe(authserv_id))
+        return 0;
+    AddressCount senders = header_addresses(headers, "From", sender);
+    const char *delivery = first_header(headers, "Delivered-To");
+    AddressCount recipients = {0};
+    if (delivery)
+        count_addresses(delivery, account, &recipients);
+    else
+        recipients = header_addresses(headers, "To", account);
+    return senders.total == 1 && senders.matching == 1 && recipients.matching &&
+           authenticated_domain(headers, authserv_id, strrchr(sender, '@') + 1);
+}
+
+int mail_sent_headers_match(json_object *headers, const char *account,
+                              const char *recipient, const char *identifier)
+{
+    AddressCount sender = header_addresses(headers, "From", account);
+    AddressCount receiver = header_addresses(headers, "To", recipient);
+    const char *id = first_header(headers, "Message-ID");
+    return sender.total == 1 && sender.matching == 1 && receiver.total == 1 &&
+           receiver.matching == 1 && id && !strcmp(id, identifier);
 }
 
 int gmail_has_label(const json_object *entry, const char *id)
@@ -1475,7 +1564,7 @@ static int inspect_message(Gmail *gmail, const char *message_id, int64_t *authen
     else
         recipients = header_addresses(headers, "To", gmail->account);
     if (senders.total == 1 && senders.matching == 1 && recipients.matching &&
-        authentic_dot_domain(local_authentication_results(headers), strrchr(gmail->dotmail, '@') + 1)) {
+        authenticated_domain(headers, "mx.google.com", strrchr(gmail->dotmail, '@') + 1)) {
         if (timestamp == 0)
             status = bridge_error(error, "Gmail", 0, 0, "invalid message receive time");
         else if (label && !gmail_has_label(message, label))
@@ -1936,6 +2025,11 @@ int gmail_fetch_staged(Gmail *gmail, const char *message_id, const Attachment *f
         return -1;
     }
     return finish_attachment_media(&media, file->size_known, file->size, error);
+}
+
+int mail_decode_attachment(const Attachment *file, Spool *destination, BridgeError *error)
+{
+    return gmail_fetch_staged(NULL, NULL, file, destination, error);
 }
 
 typedef struct {
@@ -2826,16 +2920,11 @@ static int walk_original_mime(const struct mailmime *part, RawMimeView *view, in
     return 0;
 }
 
-static int read_original_reply(Gmail *gmail, const char *id, Reply *reply, BridgeError *error)
+static int parse_original_reply(Bytes *source, Reply *reply, BridgeError *error)
 {
-    Bytes source = {0};
     struct mailmime *envelope = NULL;
-    int status = load_original_message(gmail, id, reply, &source, error);
-    if (!status && !source.len)
-        status = bridge_error(error, "Gmail", 404, BRIDGE_SOURCE_UNAVAILABLE, "original message unavailable");
-    if (!status)
-        status = parse_original(&source, &envelope, error);
-    RawMimeView view = {.reply = reply, .source = &source};
+    int status = parse_original(source, &envelope, error);
+    RawMimeView view = {.reply = reply, .source = source};
     if (!status)
         status = walk_original_mime(envelope->mm_data.mm_message.mm_msg_mime, &view, 1, error);
     const struct mailmime *part = view.plain ? view.plain : view.html;
@@ -2844,7 +2933,7 @@ static int read_original_reply(Gmail *gmail, const char *id, Reply *reply, Bridg
         Bytes decoded = {0};
         const char *charset = mailmime_content_charset_get(part->mm_content_type);
         use_text_buffer(&decoded, &reply->text, span(charset), view.plain != NULL);
-        status = read_raw_entity(&source, part, &body, 1, error);
+        status = read_raw_entity(source, part, &body, 1, error);
         if (!status)
             status = decode_mime_transfer(&body.content, body.transfer_encoding, append_transfer_bytes,
                                           &decoded, error);
@@ -2855,8 +2944,29 @@ static int read_original_reply(Gmail *gmail, const char *id, Reply *reply, Bridg
     }
     if (envelope)
         mailmime_free(envelope);
+    return status;
+}
+
+static int read_original_reply(Gmail *gmail, const char *id, Reply *reply, BridgeError *error)
+{
+    Bytes source = {0};
+    int status = load_original_message(gmail, id, reply, &source, error);
+    if (!status && !source.len)
+        status = bridge_error(error, "Gmail", 404, BRIDGE_SOURCE_UNAVAILABLE, "original message unavailable");
+    if (!status)
+        status = parse_original_reply(&source, reply, error);
     bytes_clear(&source);
     return status;
+}
+
+int mail_parse_original(Spool *source, Reply *reply, BridgeError *error)
+{
+    if (spool_read_view(source, &reply->raw_view, error))
+        return -1;
+    reply->raw_source = source;
+    uint8_t *data = (uint8_t *)reply->raw_view.data;
+    Bytes bytes = {data, reply->raw_view.length, reply->raw_view.length, data};
+    return parse_original_reply(&bytes, reply, error);
 }
 
 typedef struct {

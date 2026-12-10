@@ -371,6 +371,8 @@ int store_initialize(Store *store, const char *transport, int64_t now_ms)
         "WHEN OLD.status='unknown' AND NEW.status<>'unknown' BEGIN "
         "DELETE FROM state WHERE key='mail_attempt:'||NEW.id; END;"
         "CREATE TABLE IF NOT EXISTS gmail_replies(id TEXT PRIMARY KEY);"
+        "CREATE TABLE IF NOT EXISTS mail_sources(source_id TEXT PRIMARY KEY,spool_key TEXT NOT NULL);"
+        "CREATE INDEX IF NOT EXISTS bridge_mail_source_key ON mail_sources(spool_key);"
         "CREATE TABLE IF NOT EXISTS staged_cleanup(key TEXT PRIMARY KEY);"
         "CREATE TABLE IF NOT EXISTS task_files(task_id TEXT NOT NULL,position INTEGER NOT NULL,"
         "descriptor TEXT NOT NULL,PRIMARY KEY(task_id,position));"
@@ -495,7 +497,7 @@ static int task_text(const Bytes *text)
     return len && (len != sizeof lookup - 1 || memcmp(begin, lookup, len));
 }
 
-static int add_task(Store *store, json_object *message)
+static int add_task(Store *store, json_object *message, int *queued)
 {
     json_object *items = json_field(message, "item_list");
     json_object *files = json_object_new_array();
@@ -503,7 +505,7 @@ static int add_task(Store *store, json_object *message)
     Bytes text = {0};
     bytes_use_fixed(&text, text_storage, sizeof text_storage);
     sqlite3_stmt *stmt = NULL;
-    int result = -1, text_items = 0;
+    int result = -1, text_items = 0, created = 0;
     if (!files)
         goto done;
     size_t item_count = json_object_is_type(items, json_type_array) ? json_object_array_length(items) : 0;
@@ -538,6 +540,7 @@ static int add_task(Store *store, json_object *message)
     int status = bind_text(stmt, 1, task) |
                  sqlite3_bind_text(stmt, 2, text.data ? (const char *)text.data : "", (int)text.len, SQLITE_STATIC);
     result = status == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE ? 0 : -1;
+    created = result == 0;
     sqlite3_finalize(stmt);
     stmt = NULL;
     if (result == 0 && count) {
@@ -556,6 +559,8 @@ static int add_task(Store *store, json_object *message)
         }
     }
 done:
+    if (result == 0 && created)
+        *queued = 1;
     sqlite3_finalize(stmt);
     bytes_clear(&text);
     json_object_put(files);
@@ -605,7 +610,8 @@ static int update_context(Store *store, json_object *message, const char *source
     return result;
 }
 
-static int receive_message(Store *store, const WeChat *wechat, json_object *message, double now, int *accepted)
+static int receive_message(Store *store, const WeChat *wechat, json_object *message, double now,
+                             int *accepted, int *queued)
 {
     const char *user = json_string(message, "from_user_id");
     json_object *type = json_field(message, "message_type");
@@ -623,12 +629,14 @@ static int receive_message(Store *store, const WeChat *wechat, json_object *mess
     if (!sqlite3_changes(store->db))
         return 0;
     *accepted = 1;
-    return update_context(store, message, source, now) == 0 ? add_task(store, message) : -1;
+    return update_context(store, message, source, now) == 0 ? add_task(store, message, queued) : -1;
 }
 
-int store_receive(Store *store, const WeChat *wechat, json_object *result, double now, int *accepted)
+int store_receive_tasks(Store *store, const WeChat *wechat, json_object *result,
+                         double now, int *accepted, int *queued)
 {
     *accepted = 0;
+    *queued = 0;
     json_object *messages = json_field(result, "msgs");
     if (messages && !json_object_is_type(messages, json_type_array))
         return -1;
@@ -645,14 +653,21 @@ int store_receive(Store *store, const WeChat *wechat, json_object *result, doubl
         return -1;
     int status = 0;
     for (size_t i = 0; status == 0 && i < count; i++)
-        status = receive_message(store, wechat, json_object_array_get_idx(messages, i), now, accepted);
+        status = receive_message(store, wechat, json_object_array_get_idx(messages, i), now, accepted, queued);
     if (status == 0 && cursor_changed)
         status = store_set(store, "cursor", cursor);
     if (finish(store, status) < 0) {
         *accepted = 0;
+        *queued = 0;
         return -1;
     }
     return 0;
+}
+
+int store_receive(Store *store, const WeChat *wechat, json_object *result, double now, int *accepted)
+{
+    int queued = 0;
+    return store_receive_tasks(store, wechat, result, now, accepted, &queued);
 }
 
 int store_next_task(Store *store, double now, Task *task, double *next_due)
@@ -757,12 +772,8 @@ static int update_task_finish(Store *store, const char *task, const char *gmail_
     return done(stmt, bind_text(stmt, 1, gmail_id) | bind_text(stmt, 2, task));
 }
 
-int store_task_finish_at(Store *store, const char *task, const char *gmail_id, int64_t sent_ms)
+static int finish_sent_task(Store *store, const char *task, const char *gmail_id, int64_t sent_ms)
 {
-    if (!gmail_id)
-        return update_task_finish(store, task, NULL);
-    if (execute(store, "BEGIN IMMEDIATE") < 0)
-        return -1;
     sqlite3_stmt *stmt = NULL;
     int result = update_task_finish(store, task, gmail_id);
     if (result == 0)
@@ -778,7 +789,16 @@ int store_task_finish_at(Store *store, const char *task, const char *gmail_id, i
         if (result == 0)
             result = done(stmt, bind_text(stmt, 1, task));
     }
-    return finish(store, result);
+    return result;
+}
+
+int store_task_finish_at(Store *store, const char *task, const char *gmail_id, int64_t sent_ms)
+{
+    if (!gmail_id)
+        return update_task_finish(store, task, NULL);
+    if (execute(store, "BEGIN IMMEDIATE") < 0)
+        return -1;
+    return finish(store, finish_sent_task(store, task, gmail_id, sent_ms));
 }
 
 int store_task_finish(Store *store, const char *task, const char *gmail_id)
@@ -798,6 +818,78 @@ int store_task_unavailable(Store *store, const char *task, size_t position)
             "FROM task_files WHERE task_id=? AND position=?");
         if (result == 0)
             result = done(stmt, bind_text(stmt, 1, task) | sqlite3_bind_int64(stmt, 2, (sqlite3_int64)position));
+    }
+    return finish(store, result);
+}
+
+int store_smtp_unknown(Store *store, json_object **tasks)
+{
+    *tasks = json_object_new_array();
+    sqlite3_stmt *stmt = NULL;
+    int result = *tasks ? prepare(store, &stmt,
+        "SELECT tasks.id,COALESCE(CAST(state.value AS INTEGER),0) FROM tasks "
+        "LEFT JOIN state ON state.key='mail_attempt:'||tasks.id "
+        "WHERE tasks.status='unknown' ORDER BY tasks.id") : -1;
+    int status = SQLITE_DONE;
+    while (result == 0 && (status = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *id = (const char *)sqlite3_column_text(stmt, 0);
+        json_object *entry = id ? json_object_new_object() : NULL;
+        json_object *identifier = id ? json_object_new_string(id) : NULL;
+        json_object *attempt = json_object_new_int64(sqlite3_column_int64(stmt, 1));
+        if (!entry || !identifier || !attempt) {
+            json_object_put(identifier);
+            json_object_put(attempt);
+            json_object_put(entry);
+            result = -1;
+        } else {
+            int added = json_object_object_add(entry, "id", identifier);
+            if (added)
+                json_object_put(identifier);
+            int timestamp = json_object_object_add(entry, "attempt_ms", attempt);
+            if (timestamp)
+                json_object_put(attempt);
+            if (added || timestamp || json_object_array_add(*tasks, entry)) {
+                json_object_put(entry);
+                result = -1;
+            }
+        }
+    }
+    if (status != SQLITE_DONE)
+        result = -1;
+    sqlite3_finalize(stmt);
+    if (result < 0) {
+        json_object_put(*tasks);
+        *tasks = NULL;
+    }
+    return result;
+}
+
+int store_smtp_resolve(Store *store, const char *task, const char *sent_id)
+{
+    if (execute(store, "BEGIN IMMEDIATE") < 0)
+        return -1;
+    sqlite3_stmt *stmt = NULL;
+    int result = prepare(store, &stmt,
+        "SELECT COALESCE(CAST(state.value AS INTEGER),0) FROM tasks "
+        "LEFT JOIN state ON state.key='mail_attempt:'||tasks.id "
+        "WHERE tasks.id=? AND tasks.status='unknown'");
+    int64_t attempted = 0;
+    if (result == 0) {
+        int status = bind_text(stmt, 1, task);
+        if (status == SQLITE_OK)
+            status = sqlite3_step(stmt);
+        result = status == SQLITE_ROW ? 0 : status == SQLITE_DONE ? 1 : -1;
+        if (status == SQLITE_ROW)
+            attempted = sqlite3_column_int64(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    if (result == 0)
+        result = sent_id ? finish_sent_task(store, task, sent_id, attempted)
+                         : store_task_pending(store, task, 0, 0, 0);
+    if (result > 0) {
+        if (execute(store, "ROLLBACK") < 0)
+            return -1;
+        return 1;
     }
     return finish(store, result);
 }
@@ -879,18 +971,56 @@ static int enqueue_reply(Store *store, const char *gmail_id, const Reply *reply,
     return reply->text.len || reply->count ? advance_timestamp(store, "mail_reply_ms", reply->received_ms) : 0;
 }
 
-int store_reply_with_stages(Store *store, const char *gmail_id, const Reply *reply,
-                            OutboxStage *stages, size_t stage_count)
+static int release_mail_source(Store *store, const char *key)
+{
+    sqlite3_stmt *stmt = NULL;
+    int result = prepare(store, &stmt,
+        "INSERT OR IGNORE INTO staged_cleanup SELECT ?1 WHERE NOT EXISTS("
+        "SELECT 1 FROM mail_sources AS source JOIN outbox ON outbox.gmail_id=source.source_id "
+        "WHERE source.spool_key=?1)");
+    if (result == 0)
+        result = done(stmt, bind_text(stmt, 1, key));
+    if (result == 0) {
+        result = prepare(store, &stmt,
+            "DELETE FROM mail_sources WHERE spool_key=?1 AND NOT EXISTS("
+            "SELECT 1 FROM outbox WHERE outbox.gmail_id=mail_sources.source_id)");
+        if (result == 0)
+            result = done(stmt, bind_text(stmt, 1, key));
+    }
+    return result;
+}
+
+int store_reply_key(Store *store, const char *key, const char *source_id,
+                     const char *source_key, const Reply *reply, OutboxStage *stages,
+                     size_t stage_count)
 {
     if (execute(store, "BEGIN IMMEDIATE") < 0)
         return -1;
     sqlite3_stmt *stmt = NULL;
     int result = prepare(store, &stmt, "INSERT OR IGNORE INTO gmail_replies VALUES (?)");
     if (result == 0)
-        result = done(stmt, bind_text(stmt, 1, gmail_id));
-    if (result == 0 && sqlite3_changes(store->db))
-        result = enqueue_reply(store, gmail_id, reply, stages, stage_count);
+        result = done(stmt, bind_text(stmt, 1, key));
+    int received = result == 0 && sqlite3_changes(store->db);
+    if (received)
+        result = enqueue_reply(store, source_id, reply, stages, stage_count);
+    if (result == 0 && source_key) {
+        if (received) {
+            result = prepare(store, &stmt,
+                "INSERT INTO mail_sources(source_id,spool_key) VALUES (?,?) "
+                "ON CONFLICT(source_id) DO UPDATE SET spool_key=excluded.spool_key");
+            if (result == 0)
+                result = done(stmt, bind_text(stmt, 1, source_id) | bind_text(stmt, 2, source_key));
+        }
+        if (result == 0)
+            result = release_mail_source(store, source_key);
+    }
     return finish(store, result);
+}
+
+int store_reply_with_stages(Store *store, const char *gmail_id, const Reply *reply,
+                            OutboxStage *stages, size_t stage_count)
+{
+    return store_reply_key(store, gmail_id, gmail_id, NULL, reply, stages, stage_count);
 }
 
 int store_reply(Store *store, const char *gmail_id, const Reply *reply)
@@ -1010,7 +1140,7 @@ int store_reject_context(Store *store, int64_t sequence, const char *source)
     return done(stmt, bind_text(stmt, 1, source) | sqlite3_bind_int64(stmt, 2, sequence));
 }
 
-int store_delivery_done(Store *store, int64_t sequence)
+static int remove_delivery(Store *store, int64_t sequence)
 {
     sqlite3_stmt *stmt = NULL;
     if (prepare(store, &stmt, "DELETE FROM outbox WHERE sequence=?") < 0)
@@ -1023,13 +1153,33 @@ int store_attachment_done(Store *store, int64_t sequence)
     if (execute(store, "BEGIN IMMEDIATE") < 0)
         return -1;
     sqlite3_stmt *stmt = NULL;
+    char *source_key = NULL;
     int result = prepare(store, &stmt,
+        "SELECT mail_sources.spool_key FROM outbox JOIN mail_sources "
+        "ON outbox.gmail_id=mail_sources.source_id WHERE outbox.sequence=?");
+    if (result == 0) {
+        int status = sqlite3_bind_int64(stmt, 1, sequence);
+        if (status == SQLITE_OK)
+            status = sqlite3_step(stmt);
+        result = status == SQLITE_ROW ? read_text(stmt, 0, &source_key) : status == SQLITE_DONE ? 0 : -1;
+        sqlite3_finalize(stmt);
+    }
+    if (result == 0)
+        result = prepare(store, &stmt,
         "INSERT OR IGNORE INTO staged_cleanup SELECT 'r-'||client_id FROM outbox WHERE sequence=? AND filename IS NOT NULL");
     if (result == 0)
         result = done(stmt, sqlite3_bind_int64(stmt, 1, sequence));
     if (result == 0)
-        result = store_delivery_done(store, sequence);
+        result = remove_delivery(store, sequence);
+    if (result == 0 && source_key)
+        result = release_mail_source(store, source_key);
+    free(source_key);
     return finish(store, result);
+}
+
+int store_delivery_done(Store *store, int64_t sequence)
+{
+    return store_attachment_done(store, sequence);
 }
 
 int store_cleanup_next(Store *store, char **key)

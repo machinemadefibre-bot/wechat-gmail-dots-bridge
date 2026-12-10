@@ -1,4 +1,5 @@
 #include "store.h"
+#include "mailbox.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -26,7 +27,8 @@ enum {
     MAIL_RECONCILE_INTERVAL = 600,
     QUOTA_SECONDS = 60,
     QUOTA_PER_MINUTE = 6000,
-    RECHECK_INTERVAL = 12
+    RECHECK_INTERVAL = 12,
+    WAKE_MAIL_HINT = 1u << JOB_COUNT
 };
 
 #define MAIL_ACTIVE_INTERVAL (1.0 / MAIL_ACTIVE_HZ)
@@ -50,6 +52,8 @@ typedef struct {
         uint64_t units, baseline;
     } quota[QUOTA_SECONDS + 1];
     int sender_only;
+    int standard_mail;
+    Mailbox *submit_mailbox;
     PubSub *subscriber;
     int pull_live;
     int notice_pending;
@@ -67,6 +71,7 @@ typedef struct {
     Runtime *runtime;
     enum Job job;
     Gmail *gmail;
+    Mailbox *mailbox;
     WeChat *wechat;
     SpoolPool *spool;
     uint8_t text[BRIDGE_TEXT_CAPACITY + 1];
@@ -77,6 +82,7 @@ typedef struct {
     Submission *submission;
     uint64_t rechecking_from;
     int primary_available;
+    uint64_t warm_revision;
 } Worker;
 
 typedef struct {
@@ -160,6 +166,11 @@ static int running(const Runtime *runtime)
     return !atomic_load_explicit(&runtime->stopped, memory_order_relaxed);
 }
 
+static int mailbox_running(void *context)
+{
+    return running(context);
+}
+
 static void log_error(const Runtime *runtime, const BridgeError *error)
 {
     if (!running(runtime))
@@ -182,6 +193,12 @@ static uint64_t revision(Runtime *runtime, enum Job job)
     uint64_t current = runtime->revision[job];
     pthread_mutex_unlock(&runtime->mutex);
     return current;
+}
+
+static int continue_mail_warming(void *context)
+{
+    Worker *worker = context;
+    return running(worker->runtime) && revision(worker->runtime, SUBMIT) == worker->warm_revision;
 }
 
 /* The server can finish a lookup before acknowledging a concurrent send, or vice versa. */
@@ -216,10 +233,14 @@ static int restore_mail_window(Runtime *runtime, Store *store)
 static void wake_jobs(Runtime *runtime, unsigned jobs, int64_t sent_ms, int64_t reply_ms)
 {
     pthread_mutex_lock(&runtime->mutex);
+    if ((jobs & WAKE_MAIL_HINT) && runtime->standard_mail && runtime->pull_live)
+        jobs &= ~(1u << COLLECT);
     for (unsigned job = 0; job < JOB_COUNT; job++) {
         if (jobs & (1u << job))
             runtime->revision[job]++;
     }
+    if ((jobs & (1u << SUBMIT)) && runtime->submit_mailbox)
+        mailbox_wake(runtime->submit_mailbox);
     if (sent_ms || reply_ms)
         update_mail_window(runtime, sent_ms, reply_ms, unix_ms(), monotonic());
     pthread_cond_broadcast(&runtime->wake);
@@ -400,6 +421,18 @@ static int reserve_quota(Runtime *runtime, unsigned cost, int primary, BridgeErr
     return bridge_error(error, "Gmail", 0, BRIDGE_NOT_SUBMITTED, "stopped before request");
 }
 
+static int before_submit(void *context, BridgeError *error)
+{
+    Worker *worker = context;
+    Submission *send = worker->submission;
+    int64_t started_ms = unix_ms();
+    if (!send || !running(worker->runtime) ||
+        store_task_begin(send->store, send->task, started_ms, wall() + RECHECK_INTERVAL))
+        return bridge_error(error, "SQLite", 0, BRIDGE_NOT_SUBMITTED, "cannot record submission");
+    send->started_ms = started_ms;
+    return 0;
+}
+
 static int before_request(void *context, unsigned cost, int sending, BridgeError *error)
 {
     Worker *worker = context;
@@ -408,15 +441,7 @@ static int before_request(void *context, unsigned cost, int sending, BridgeError
         return -1;
     if (primary)
         worker->primary_available = 0;
-    if (sending) {
-        /* Log the attempt after waiting for quota, but before Gmail can receive any bytes. */
-        Submission *send = worker->submission;
-        int64_t started_ms = unix_ms();
-        if (!send || store_task_begin(send->store, send->task, started_ms, wall() + RECHECK_INTERVAL))
-            return bridge_error(error, "SQLite", 0, BRIDGE_NOT_SUBMITTED, "cannot record submission");
-        send->started_ms = started_ms;
-    }
-    return 0;
+    return sending ? before_submit(worker, error) : 0;
 }
 
 static double on_wall(double deadline)
@@ -487,14 +512,40 @@ static double retry_at(unsigned attempts)
     return wall() + (delay < 3600 ? delay : 3600);
 }
 
-static int check_gmail(Worker *worker, BridgeError *error)
+static int check_mail(Worker *worker, BridgeError *error)
 {
     if (worker->gmail_checked)
         return 0;
-    if (gmail_check_account(worker->gmail, error) < 0)
+    int result = worker->mailbox ? mailbox_ensure_token(worker->mailbox, error)
+                                : gmail_check_account(worker->gmail, error);
+    if (result < 0)
         return -1;
     worker->gmail_checked = 1;
     return 0;
+}
+
+static int ensure_mail_token(Worker *worker, BridgeError *error)
+{
+    return worker->mailbox ? mailbox_ensure_token(worker->mailbox, error)
+                           : gmail_ensure_token(worker->gmail, error);
+}
+
+static double mail_retry_at(const Worker *worker)
+{
+    return worker->mailbox ? mailbox_retry_at(worker->mailbox) : gmail_retry_at(worker->gmail);
+}
+
+static int fetch_mail_file(Worker *worker, const char *source_id, const Attachment *file,
+                            Spool *destination, BridgeError *error)
+{
+    return worker->mailbox ? mailbox_fetch_staged(worker->mailbox, source_id, file, destination, error)
+                           : gmail_fetch_staged(worker->gmail, source_id, file, destination, error);
+}
+
+static int read_mail_reply(Worker *worker, const char *source_id, Reply *reply, BridgeError *error)
+{
+    return worker->mailbox ? mailbox_read_reply(worker->mailbox, source_id, reply, error)
+                           : gmail_read_reply(worker->gmail, source_id, reply, error);
 }
 
 static void receive_wechat(Worker *worker, Store *store)
@@ -507,7 +558,7 @@ static void receive_wechat(Worker *worker, Store *store)
     while (running(runtime)) {
         char *cursor = NULL;
         json_object *response = NULL;
-        int accepted = 0;
+        int accepted = 0, queued = 0;
         error = (BridgeError){0};
         int rc = store_get(store, "cursor", &cursor);
         if (rc < 0) {
@@ -515,14 +566,18 @@ static void receive_wechat(Worker *worker, Store *store)
         } else if (wechat_poll(worker->wechat, cursor ? cursor : "", &response, &error) < 0) {
             log_error(runtime, &error);
             rc = -1;
-        } else if ((rc = store_receive(store, worker->wechat, response, wall(), &accepted)) < 0) {
+        } else if ((rc = store_receive_tasks(store, worker->wechat, response, wall(), &accepted, &queued)) < 0) {
             log_store(runtime, store);
         }
         free(cursor);
         json_object_put(response);
         if (rc == 0) {
-            if (accepted)
-                wake_jobs(runtime, (1u << SUBMIT) | (1u << DELIVER) | (1u << COLLECT), 0, 0);
+            if (accepted) {
+                unsigned jobs = (1u << DELIVER) | (1u << COLLECT) | WAKE_MAIL_HINT;
+                if (queued)
+                    jobs |= 1u << SUBMIT;
+                wake_jobs(runtime, jobs, 0, 0);
+            }
             delay = 2;
         } else {
             wait_for_work(runtime, JOB_COUNT, 0, monotonic() + (error.remote_code == -14 ? 3600 : delay));
@@ -616,12 +671,12 @@ static int download_task_files(Worker *worker, Store *store, const Task *task, T
 static int accept_sent(Worker *worker, Store *store, const char *task, const char *message_id,
                        int64_t attempt_ms)
 {
-    int64_t sent_ms = gmail_sent_ms(worker->gmail);
+    int64_t sent_ms = worker->mailbox ? mailbox_sent_ms(worker->mailbox) : gmail_sent_ms(worker->gmail);
     if (!sent_ms)
         sent_ms = attempt_ms;
     int result = store_task_finish_at(store, task, message_id, sent_ms);
     if (result == 0)
-        wake_jobs(worker->runtime, 1u << COLLECT, sent_ms, 0);
+        wake_jobs(worker->runtime, (1u << COLLECT) | WAKE_MAIL_HINT, sent_ms, 0);
     return result;
 }
 
@@ -629,7 +684,11 @@ static int reconcile_task(Worker *worker, Store *store, const Task *task)
 {
     BridgeError error = {0};
     char *sent = NULL;
-    if (check_gmail(worker, &error) < 0 || gmail_recover(worker->gmail, task->id, &sent, &error) < 0)
+    int result = check_mail(worker, &error);
+    if (result == 0)
+        result = worker->mailbox ? mailbox_recover(worker->mailbox, task->id, &sent, &error)
+                                 : gmail_recover(worker->gmail, task->id, &sent, &error);
+    if (result < 0)
         log_error(worker->runtime, &error);
     int rc = sent ? accept_sent(worker, store, task->id, sent, task->attempt_ms)
                   : store_task_pending(store, task->id, 1, retry_at(task->checks), task->checks + 1);
@@ -647,7 +706,7 @@ static int submit_task(Worker *worker, Store *store, const Task *task)
     char *sent = NULL;
     int completed = 0, unavailable = 0;
     int result;
-    if (check_gmail(worker, &error) < 0 || gmail_ensure_token(worker->gmail, &error) < 0 ||
+    if (check_mail(worker, &error) < 0 || ensure_mail_token(worker, &error) < 0 ||
         download_task_files(worker, store, task, &files, &failed_position, &error) < 0) {
         log_error(worker->runtime, &error);
         if (error.remote_code == BRIDGE_SOURCE_UNAVAILABLE) {
@@ -665,8 +724,11 @@ static int submit_task(Worker *worker, Store *store, const Task *task)
 
     Submission submission = {.store = store, .task = task->id};
     worker->submission = &submission;
-    int rc = gmail_send_staged(worker->gmail, task->id, task->text ? task->text : "", files.files,
-                               files.count, &sent, &error);
+    const char *text = task->text ? task->text : "";
+    int rc = worker->mailbox ? mailbox_send_staged(worker->mailbox, task->id, text, files.files,
+                                                   files.count, &sent, &error)
+                             : gmail_send_staged(worker->gmail, task->id, text, files.files,
+                                                 files.count, &sent, &error);
     worker->submission = NULL;
     result = 0;
     if (rc == 0 && sent) {
@@ -676,10 +738,11 @@ static int submit_task(Worker *worker, Store *store, const Task *task)
     }
     log_error(worker->runtime, &error);
     long status = error.http_status;
-    if (!submission.started_ms || status == 401 || status == 403 || status == 429 ||
-        (error.service && !strcmp(error.service, "Gmail MIME")))
+    if (!submission.started_ms || error.remote_code == BRIDGE_NOT_SUBMITTED ||
+        (!worker->mailbox && (status == 401 || status == 403 || status == 429 ||
+                              (error.service && !strcmp(error.service, "Gmail MIME")))))
         result = store_task_pending(store, task->id, 0, retry_at(task->checks), task->checks + 1);
-    else if (status == 400 || status == 404 || status == 413 || status == 422)
+    else if (!worker->mailbox && (status == 400 || status == 404 || status == 413 || status == 422))
         result = store_task_finish(store, task->id, NULL);
 done:
     free(sent);
@@ -691,8 +754,25 @@ done:
 
 static double next_refresh(Worker *worker, double earliest)
 {
-    double ready = worker->gmail_checked ? (double)gmail_refresh_at(worker->gmail) : 0;
+    double ready = worker->gmail_checked ? (double)(worker->mailbox ? mailbox_refresh_at(worker->mailbox)
+                                                                  : gmail_refresh_at(worker->gmail)) : 0;
     return earliest > ready ? earliest : ready;
+}
+
+static void refresh_mail_connection(Worker *worker, uint64_t observed,
+                                      double *refresh_retry, unsigned *delay)
+{
+    BridgeError error = {0};
+    worker->warm_revision = observed;
+    if (check_mail(worker, &error) == 0 && ensure_mail_token(worker, &error) == 0 &&
+        (!worker->mailbox || mailbox_warm_submit(worker->mailbox, &error) == 0)) {
+        *refresh_retry = 0;
+        *delay = 2;
+    } else {
+        log_error(worker->runtime, &error);
+        *refresh_retry = retry_deadline(*delay, mail_retry_at(worker));
+        *delay = backoff(*delay);
+    }
 }
 
 static void submit_tasks(Worker *worker, Store *store)
@@ -702,18 +782,8 @@ static void submit_tasks(Worker *worker, Store *store)
     unsigned delay = 2;
     while (running(runtime)) {
         uint64_t observed = revision(runtime, SUBMIT);
-        /* Refresh on the server's token schedule even during an idle conversation. */
-        if (monotonic() >= next_refresh(worker, refresh_retry)) {
-            BridgeError error = {0};
-            if (check_gmail(worker, &error) == 0 && gmail_ensure_token(worker->gmail, &error) == 0) {
-                refresh_retry = 0;
-                delay = 2;
-            } else {
-                log_error(runtime, &error);
-                refresh_retry = retry_deadline(delay, gmail_retry_at(worker->gmail));
-                delay = backoff(delay);
-            }
-        }
+        if (!worker->mailbox && monotonic() >= next_refresh(worker, refresh_retry))
+            refresh_mail_connection(worker, observed, &refresh_retry, &delay);
         Task task = {0};
         bytes_use_fixed(&task.text_buffer, worker->text, sizeof worker->text);
         double due;
@@ -722,6 +792,8 @@ static void submit_tasks(Worker *worker, Store *store)
             rc = task.unknown ? reconcile_task(worker, store, &task) : submit_task(worker, store, &task);
         int idle = !task.id;
         task_clear(&task);
+        if (rc == 0 && idle && worker->mailbox && monotonic() >= next_refresh(worker, refresh_retry))
+            refresh_mail_connection(worker, observed, &refresh_retry, &delay);
         if (rc < 0) {
             log_store(runtime, store);
             wait_for_work(runtime, SUBMIT, observed, monotonic() + 2);
@@ -951,7 +1023,7 @@ static void stage_inline_files(Worker *worker, const char *id, const Reply *repl
         BridgeError error = {0};
         Spool *source = open_reply_source(worker, stages[i].client_id,
                                          file->size_known ? file->size : SIZE_MAX, &error);
-        if (!source || gmail_fetch_staged(worker->gmail, id, file, source, &error) < 0)
+        if (!source || fetch_mail_file(worker, id, file, source, &error) < 0)
             log_error(worker->runtime, &error);
         if (spool_keep(source, &error) < 0)
             log_error(worker->runtime, &error);
@@ -959,7 +1031,8 @@ static void stage_inline_files(Worker *worker, const char *id, const Reply *repl
     }
 }
 
-static int queue_reply(Worker *worker, Store *store, const char *id, const Reply *reply, BridgeError *error)
+static int queue_reply(Worker *worker, Store *store, const char *id, const char *key,
+                        const Reply *reply, BridgeError *error)
 {
     size_t count = 0;
     for (size_t i = 0; i < reply->count; i++)
@@ -978,7 +1051,16 @@ static int queue_reply(Worker *worker, Store *store, const char *id, const Reply
 
     /* This connection belongs exclusively to the collector. INSERT OR IGNORE leaves its count unchanged. */
     sqlite3_int64 before = sqlite3_total_changes64(store->db);
-    int rc = count ? store_reply_with_stages(store, id, reply, stages, count) : store_reply(store, id, reply);
+    char source_key[97];
+    const char *retained = NULL;
+    if (worker->mailbox) {
+        if (mailbox_source_key(id, source_key) < 0) {
+            free(stages);
+            return bridge_error(error, "IMAP", 0, 0, "invalid original message identifier");
+        }
+        retained = source_key;
+    }
+    int rc = store_reply_key(store, key, id, retained, reply, stages, count);
     if (rc < 0) {
         free(stages);
         return bridge_error(error, "SQLite", 0, 0, "无法保存待发送邮件");
@@ -1008,12 +1090,12 @@ static int deliver_mail(Worker *worker, Store *store, MailBatch *batch, BridgeEr
             continue;
         Reply reply = {0};
         bytes_use_fixed(&reply.text, worker->text, sizeof worker->text);
-        int rc = gmail_read_reply(worker->gmail, mail->id, &reply, error);
+        int rc = read_mail_reply(worker, mail->id, &reply, error);
         reply.received_ms = mail->received;
         if (rc < 0 && error->remote_code == BRIDGE_SOURCE_UNAVAILABLE)
             rc = 0;
         if (rc == 0)
-            rc = queue_reply(worker, store, mail->id, &reply, error);
+            rc = queue_reply(worker, store, mail->id, mail->id, &reply, error);
         reply_clear(&reply);
         if (rc < 0)
             return -1;
@@ -1026,7 +1108,7 @@ static int scan_mail(Worker *worker, Store *store, enum MailSource source, uint6
 {
     double started = wall(), since = 0;
     int64_t begin_ms = 0;
-    if (release_stages(worker, store, error) < 0 || check_gmail(worker, error) < 0)
+    if (release_stages(worker, store, error) < 0 || check_mail(worker, error) < 0)
         return -1;
     if (read_cursor(store, &begin_ms, &since) < 0)
         return bridge_error(error, "SQLite", 0, 0, "邮件游标不可读");
@@ -1155,7 +1237,7 @@ static int prepare_scope(Worker *worker, Store *store, MailWatch *watch, BridgeE
     if (!label)
         return 0;
     if (monotonic() >= watch->label_check_at) {
-        if (check_gmail(worker, error) || gmail_check_label(worker->gmail, error))
+        if (check_mail(worker, error) || gmail_check_label(worker->gmail, error))
             return -1;
         watch->label_check_at = monotonic() + 86400;
         fprintf(stderr, "INFO Gmail 已核验专用收件标签\n");
@@ -1238,7 +1320,7 @@ static int sync_mail(Worker *worker, Store *store, MailWatch *watch, uint64_t *t
     if (worker->runtime->sender_only) {
         /* A sender query has no history watermark. Notifications only wake this overlapping
            search. Replay the same sender from the durable start to cover late search indexing. */
-        if (check_gmail(worker, error))
+        if (check_mail(worker, error))
             return -1;
         if (worker->runtime->subscriber && monotonic() >= watch->renew_at) {
             uint64_t ignored = 0;
@@ -1250,7 +1332,7 @@ static int sync_mail(Worker *worker, Store *store, MailWatch *watch, uint64_t *t
     }
     if (!worker->runtime->subscriber)
         return reconcile_mail(worker, store, watch, MAIL_SEARCH, error);
-    if (check_gmail(worker, error))
+    if (check_mail(worker, error))
         return -1;
     uint64_t anchor = 0;
     if (monotonic() >= watch->renew_at)
@@ -1315,7 +1397,119 @@ static void collect_replies(Worker *worker, Store *store)
             wait_for_work(runtime, COLLECT, observed, deadline);
         } else {
             log_error(runtime, &error);
-            wait_for_work(runtime, JOB_COUNT, 0, retry_deadline(delay, gmail_retry_at(worker->gmail)));
+            wait_for_work(runtime, JOB_COUNT, 0, retry_deadline(delay, mail_retry_at(worker)));
+            delay = backoff(delay);
+        }
+    }
+}
+
+typedef struct {
+    Worker *worker;
+    Store *store;
+} MailboxCollection;
+
+static int accept_mailbox_reply(void *context, const char *id, const char *key,
+                                 int64_t received_ms, BridgeError *error)
+{
+    MailboxCollection *collection = context;
+    Worker *worker = collection->worker;
+    if (!running(worker->runtime))
+        return bridge_error(error, "IMAP", 0, 0, "stopped before committing received mail");
+    int seen = 0;
+    if (store_reply_seen(collection->store, key, &seen) < 0)
+        return bridge_error(error, "SQLite", 0, 0, "cannot read received message key");
+    Reply reply = {0};
+    bytes_use_fixed(&reply.text, worker->text, sizeof worker->text);
+    int result = seen ? 0 : read_mail_reply(worker, id, &reply, error);
+    if (result < 0 && error->remote_code == BRIDGE_SOURCE_UNAVAILABLE)
+        result = 0;
+    reply.received_ms = received_ms;
+    if (result == 0)
+        result = queue_reply(worker, collection->store, id, key, &reply, error);
+    reply_clear(&reply);
+    return result;
+}
+
+static double mailbox_interval(Runtime *runtime)
+{
+    pthread_mutex_lock(&runtime->mutex);
+    double interval = runtime->pull_live ? MAIL_RECONCILE_INTERVAL :
+                      monotonic() < runtime->active_until ? MAIL_ACTIVE_INTERVAL : MAIL_IDLE_INTERVAL;
+    pthread_mutex_unlock(&runtime->mutex);
+    return interval;
+}
+
+static void collect_mailbox(Worker *worker, Store *store)
+{
+    Runtime *runtime = worker->runtime;
+    MailboxCollection collection = {worker, store};
+    unsigned delay = 2;
+    while (running(runtime)) {
+        uint64_t observed = revision(runtime, COLLECT);
+        BridgeError error = {0};
+        int64_t begin_ms = 0;
+        double since = 0;
+        char *saved = NULL, *next = NULL;
+        int result = read_cursor(store, &begin_ms, &since);
+        if (result == 0)
+            result = store_get(store, "imap_cursor", &saved);
+        if (result < 0)
+            bridge_error(&error, "SQLite", 0, 0, "cannot read IMAP checkpoint");
+        if (result == 0)
+            result = release_stages(worker, store, &error);
+        if (result == 0)
+            result = check_mail(worker, &error);
+        if (result == 0)
+            result = mailbox_scan(worker->mailbox, saved, begin_ms, accept_mailbox_reply,
+                                  &collection, &next, &error);
+        if (result == 0 && running(runtime) && next && (!saved || strcmp(saved, next)) &&
+            store_set(store, "imap_cursor", next) < 0)
+            result = bridge_error(&error, "SQLite", 0, 0, "cannot save IMAP checkpoint");
+        free(saved);
+        free(next);
+        cleanup_staged(worker, store);
+        if (result == 0) {
+            delay = 2;
+            wait_for_work(runtime, COLLECT, observed, monotonic() + mailbox_interval(runtime));
+        } else {
+            log_error(runtime, &error);
+            wait_for_work(runtime, COLLECT, observed, retry_deadline(delay, mail_retry_at(worker)));
+            delay = backoff(delay);
+        }
+    }
+}
+
+static void notice_internet_mail(void *context)
+{
+    Worker *worker = context;
+    Runtime *runtime = worker->runtime;
+    pthread_mutex_lock(&runtime->mutex);
+    runtime->pull_live = 1;
+    pthread_mutex_unlock(&runtime->mutex);
+    wake_jobs(runtime, 1u << COLLECT, 0, 0);
+}
+
+static void listen_mailbox(Worker *worker)
+{
+    Runtime *runtime = worker->runtime;
+    mailbox_on_notice(worker->mailbox, notice_internet_mail, worker);
+    unsigned delay = 2;
+    while (running(runtime)) {
+        uint64_t observed = revision(runtime, LISTEN);
+        BridgeError error = {0};
+        int result = mailbox_idle(worker->mailbox, 1500, &error);
+        pthread_mutex_lock(&runtime->mutex);
+        runtime->pull_live = result == 0;
+        pthread_mutex_unlock(&runtime->mutex);
+        if (result != 0)
+            wake_jobs(runtime, 1u << COLLECT, 0, 0);
+        if (result == 0) {
+            delay = 2;
+        } else if (result > 0) {
+            wait_for_work(runtime, LISTEN, observed, monotonic() + MAIL_RECONCILE_INTERVAL);
+        } else {
+            log_error(runtime, &error);
+            wait_for_work(runtime, LISTEN, observed, retry_deadline(delay, mail_retry_at(worker)));
             delay = backoff(delay);
         }
     }
@@ -1337,9 +1531,9 @@ static int media_item(Worker *worker, Store *store, const Delivery *pending,
     int result = 0;
     if (!spool_is_ready(*source)) {
         Reply reply = {0};
-        result = check_gmail(worker, error);
+        result = check_mail(worker, error);
         if (result == 0)
-            result = gmail_read_reply(worker->gmail, pending->gmail_id, &reply, error);
+            result = read_mail_reply(worker, pending->gmail_id, &reply, error);
         if (result == 0) {
             const Attachment *file = pending->position < reply.count ? &reply.files[pending->position] : NULL;
             if (!file || !file->name || strcmp(file->name, pending->filename)) {
@@ -1347,7 +1541,7 @@ static int media_item(Worker *worker, Store *store, const Delivery *pending,
             } else if (file->size_known && spool_expect(*source, file->size, error) < 0) {
                 result = -1;
             } else {
-                result = gmail_fetch_staged(worker->gmail, pending->gmail_id, file, *source, error);
+                result = fetch_mail_file(worker, pending->gmail_id, file, *source, error);
             }
         }
         reply_clear(&reply);
@@ -1435,7 +1629,7 @@ static void send_replies(Worker *worker, Store *store)
             if (!settled && spool_keep(source, &error) < 0)
                 log_error(runtime, &error);
             spool_close(source);
-            if (settled && pending.filename)
+            if (settled && (pending.filename || worker->mailbox))
                 cleanup_staged(worker, store);
         }
         int idle = !pending.client_id || !isfinite(due);
@@ -1455,7 +1649,10 @@ static void *work(void *argument)
 {
     Worker *worker = argument;
     if (worker->job == LISTEN) {
-        listen_mail(worker->runtime);
+        if (worker->mailbox)
+            listen_mailbox(worker);
+        else
+            listen_mail(worker->runtime);
         return NULL;
     }
     Store store = {0};
@@ -1468,7 +1665,12 @@ static void *work(void *argument)
     switch (worker->job) {
     case RECEIVE: receive_wechat(worker, &store); break;
     case SUBMIT: submit_tasks(worker, &store); break;
-    case COLLECT: collect_replies(worker, &store); break;
+    case COLLECT:
+        if (worker->mailbox)
+            collect_mailbox(worker, &store);
+        else
+            collect_replies(worker, &store);
+        break;
     case DELIVER: send_replies(worker, &store); break;
     default: break;
     }
@@ -1506,15 +1708,16 @@ static int run(Runtime *runtime, Worker workers[JOB_COUNT])
     int status = pthread_sigmask(SIG_BLOCK, &signals, NULL);
     size_t count = 0;
     pthread_t threads[JOB_COUNT];
-    size_t jobs = runtime->subscriber ? JOB_COUNT : LISTEN;
+    size_t jobs = runtime->subscriber || runtime->standard_mail ? JOB_COUNT : LISTEN;
     while (status == 0 && count < jobs) {
         status = pthread_create(&threads[count], NULL, work, &workers[count]);
         if (status == 0)
             ++count;
     }
     if (status == 0) {
-        fprintf(stderr, "INFO 微信与 Dotmail 转发服务已启动，Gmail %s\n",
-                runtime->subscriber ? "Pub/Sub 正在连接" : "定时查收");
+        const char *mode = runtime->standard_mail ? "IMAP IDLE 正在连接" :
+                           runtime->subscriber ? "Gmail Pub/Sub 正在连接" : "Gmail 定时查收";
+        fprintf(stderr, "INFO 微信与 Dotmail 转发服务已启动，%s\n", mode);
         int signal = 0;
         while ((status = sigwait(&signals, &signal)) == 0 && signal == SIGUSR1)
             wake_jobs(runtime, 1u << COLLECT, 0, 0);
@@ -1522,6 +1725,10 @@ static int run(Runtime *runtime, Worker workers[JOB_COUNT])
 
     atomic_store_explicit(&runtime->stopped, 1, memory_order_relaxed);
     http_interrupt();
+    for (size_t i = 0; i < JOB_COUNT; i++) {
+        if (workers[i].mailbox)
+            mailbox_interrupt(workers[i].mailbox);
+    }
     wake_jobs(runtime, 0, 0, 0);
     for (size_t i = 0; i < count; i++)
         pthread_join(threads[i], NULL);
@@ -1574,6 +1781,39 @@ static json_object *read_config(const char *directory, const char *name, int *mi
     return object;
 }
 
+static int resolve_config_path(json_object *config, const char *name, const char *directory,
+                                 const char *fallback, BridgeError *error)
+{
+    json_object *value = json_field(config, name);
+    if (!value && !fallback)
+        return 0;
+    const char *path = value ? json_string(config, name) : fallback;
+    if (!path || !*path || (value && strlen(path) != (size_t)json_object_get_string_len(value)))
+        return bridge_error(error, "邮箱配置", 0, 0, "invalid private file path");
+    if (*path == '/')
+        return 0;
+    char *absolute = path_in(directory, path);
+    json_object *resolved = absolute ? json_object_new_string(absolute) : NULL;
+    free(absolute);
+    if (!resolved)
+        return bridge_error(error, "内存", 0, 0, "cannot resolve private file path");
+    return json_object_object_add(config, name, resolved) == 0 ? 0 :
+           bridge_error(error, "内存", 0, 0, "cannot save private file path");
+}
+
+static int prepare_mail_config(json_object *config, const char *directory, BridgeError *error)
+{
+    if (resolve_config_path(config, "ca_file", directory, NULL, error) < 0)
+        return -1;
+    json_object *oauth = json_field(config, "oauth2");
+    if (oauth && !json_object_is_type(oauth, json_type_object))
+        return bridge_error(error, "邮箱配置", 0, 0, "invalid OAuth configuration");
+    json_object *ca = json_field(config, "ca_file");
+    if (oauth && ca && json_object_object_add(oauth, "ca_file", json_object_get(ca)) < 0)
+        return bridge_error(error, "内存", 0, 0, "cannot retain OAuth trust store");
+    return oauth ? resolve_config_path(oauth, "token_file", directory, "mail-oauth2.json", error) : 0;
+}
+
 static int open_lock(const char *directory)
 {
     char *filename = path_in(directory, "bridge.lock");
@@ -1597,14 +1837,17 @@ static int open_spools(const char *directory, const char *binding, Worker worker
     }
     int rc = 0;
     for (size_t i = 0; i < JOB_COUNT; i++) {
-        if (!workers[i].gmail)
+        if ((!workers[i].gmail && !workers[i].mailbox) || workers[i].job == LISTEN)
             continue;
         workers[i].spool = spool_pool_open(path, error);
         if (!workers[i].spool) {
             rc = -1;
             break;
         }
-        gmail_use_spool_pool(workers[i].gmail, workers[i].spool);
+        if (workers[i].mailbox)
+            mailbox_use_spool_pool(workers[i].mailbox, workers[i].spool);
+        else
+            gmail_use_spool_pool(workers[i].gmail, workers[i].spool);
     }
     free(path);
     return rc;
@@ -1614,31 +1857,44 @@ static int open_workers(Runtime *runtime, Worker workers[JOB_COUNT], json_object
                         json_object *wechat, BridgeError *error)
 {
     json_object *sender = NULL;
-    if (json_object_object_get_ex(mail, "sender_only", &sender)) {
+    if (!runtime->standard_mail && json_object_object_get_ex(mail, "sender_only", &sender)) {
         if (!json_object_is_type(sender, json_type_boolean))
             return bridge_error(error, "Gmail", 0, 0, "invalid sender_only");
         runtime->sender_only = json_object_get_boolean(sender);
     }
     json_object *quota = NULL;
     runtime->quota_limit = QUOTA_PER_MINUTE;
-    if (json_object_object_get_ex(mail, "quota_per_minute", &quota)) {
+    if (!runtime->standard_mail && json_object_object_get_ex(mail, "quota_per_minute", &quota)) {
         if (!json_object_is_type(quota, json_type_int) || json_object_get_int64(quota) <= 0)
             return bridge_error(error, "Gmail", 0, 0, "invalid quota_per_minute");
         runtime->quota_limit = json_object_get_uint64(quota);
     }
     workers[LISTEN].runtime = runtime;
     workers[LISTEN].job = LISTEN;
-    for (unsigned job = 0; job < LISTEN; job++) {
+    unsigned jobs = runtime->standard_mail ? JOB_COUNT : LISTEN;
+    for (unsigned job = 0; job < jobs; job++) {
         Worker *worker = &workers[job];
         worker->runtime = runtime;
         worker->job = (enum Job)job;
         if (job != RECEIVE) {
-            worker->gmail = gmail_open(mail, error);
-            if (!worker->gmail)
-                return -1;
-            gmail_use_quota(worker->gmail, before_request, worker);
+            if (runtime->standard_mail) {
+                worker->mailbox = mailbox_open(mail, error);
+                if (!worker->mailbox)
+                    return -1;
+                mailbox_before_submit(worker->mailbox, before_submit, worker);
+                mailbox_while_running(worker->mailbox, mailbox_running, runtime);
+                if (job == SUBMIT) {
+                    runtime->submit_mailbox = worker->mailbox;
+                    mailbox_while_warming(worker->mailbox, continue_mail_warming, worker);
+                }
+            } else {
+                worker->gmail = gmail_open(mail, error);
+                if (!worker->gmail)
+                    return -1;
+                gmail_use_quota(worker->gmail, before_request, worker);
+            }
         }
-        if (job != COLLECT) {
+        if (job != COLLECT && job != LISTEN) {
             worker->wechat = wechat_open(wechat, error);
             if (!worker->wechat)
                 return -1;
@@ -1662,33 +1918,45 @@ static int bridge(const char *directory)
         return -1;
     }
 
-    json_object *mail_config = read_config(directory, "gmail.json", NULL);
+    int missing_mail = 0;
+    json_object *mail_config = read_config(directory, "mail.json", &missing_mail);
+    runtime.standard_mail = !missing_mail;
+    if (missing_mail)
+        mail_config = read_config(directory, "gmail.json", NULL);
     json_object *wechat_config = read_config(directory, "wechat.json", NULL);
     if (!mail_config || !wechat_config) {
-        bridge_error(&error, "授权", 0, 0, "无法读取 Gmail 或微信授权文件");
+        bridge_error(&error, "授权", 0, 0, "无法读取邮箱或微信授权文件");
         goto done;
     }
+    if (runtime.standard_mail && prepare_mail_config(mail_config, directory, &error) < 0)
+        goto done;
     if (open_workers(&runtime, workers, mail_config, wechat_config, &error) < 0)
         goto done;
     open_cache(&cache);
     for (size_t i = 0; i < JOB_COUNT; i++) {
         if (workers[i].gmail)
             gmail_use_tls_cache(workers[i].gmail, cache.handle);
+        if (workers[i].mailbox)
+            mailbox_use_tls_cache(workers[i].mailbox, cache.handle);
     }
 
     Gmail *gmail = workers[SUBMIT].gmail;
-    int missing = 0;
-    json_object *key = read_config(directory, "pubsub.json", &missing);
-    if (!missing) {
-        BridgeError setup_error = {0};
-        runtime.subscriber = pubsub_open(key, gmail_account(gmail), cache.handle, &setup_error);
-        if (!runtime.subscriber)
-            log_error(&runtime, &setup_error);
+    if (!runtime.standard_mail) {
+        int missing = 0;
+        json_object *key = read_config(directory, "pubsub.json", &missing);
+        if (!missing) {
+            BridgeError setup_error = {0};
+            runtime.subscriber = pubsub_open(key, gmail_account(gmail), cache.handle, &setup_error);
+            if (!runtime.subscriber)
+                log_error(&runtime, &setup_error);
+        }
+        json_object_put(key);
     }
-    json_object_put(key);
     WeChat *wechat = workers[RECEIVE].wechat;
     char binding[65], transport[65], db_name[46];
-    if (store_binding(gmail_account(gmail), gmail_dotmail(gmail), wechat_owner(wechat), binding) < 0 ||
+    const char *account = runtime.standard_mail ? mailbox_identity(workers[SUBMIT].mailbox) : gmail_account(gmail);
+    const char *dotmail = runtime.standard_mail ? mailbox_dotmail(workers[SUBMIT].mailbox) : gmail_dotmail(gmail);
+    if (store_binding(account, dotmail, wechat_owner(wechat), binding) < 0 ||
         store_transport(wechat, transport) < 0) {
         bridge_error(&error, "授权", 0, 0, "无法计算账号绑定标识");
         goto done;
@@ -1698,7 +1966,8 @@ static int bridge(const char *directory)
     int64_t started_ms = unix_ms();
     if (!database || store_open(&store, database) < 0 ||
         store_initialize(&store, transport, started_ms) < 0 || store_release_stages(&store) < 0 ||
-        restore_mail_window(&runtime, &store) < 0 || restore_scope(&workers[COLLECT], &store, started_ms) < 0) {
+        restore_mail_window(&runtime, &store) < 0 ||
+        (!runtime.standard_mail && restore_scope(&workers[COLLECT], &store, started_ms) < 0)) {
         log_store(&runtime, &store);
         goto done;
     }
@@ -1714,6 +1983,8 @@ done:
     for (size_t i = 0; i < JOB_COUNT; i++) {
         if (workers[i].gmail)
             gmail_close(workers[i].gmail);
+        if (workers[i].mailbox)
+            mailbox_close(workers[i].mailbox);
         if (workers[i].wechat)
             wechat_close(workers[i].wechat);
         spool_pool_close(workers[i].spool);
@@ -1728,15 +1999,149 @@ done:
     return result;
 }
 
+static int smtp_recovery(const char *directory, const char *task, int confirmed)
+{
+    Runtime runtime = {0};
+    Store store = {0};
+    BridgeError error = {0};
+    Mailbox *mailbox = NULL;
+    WeChat *wechat = NULL;
+    SpoolPool *spool = NULL;
+    char *database = NULL, *spool_path = NULL;
+    json_object *tasks = NULL;
+    Bytes identifier = {0};
+    int fd = open_lock(directory), result = -1;
+    json_object *mail_config = NULL, *wechat_config = NULL;
+    if (fd < 0) {
+        bridge_error(&error, "数据目录", 0, 0, "stop the bridge service before resolving SMTP tasks");
+        goto done;
+    }
+    mail_config = read_config(directory, "mail.json", NULL);
+    wechat_config = read_config(directory, "wechat.json", NULL);
+    if (!mail_config || !wechat_config) {
+        bridge_error(&error, "邮箱配置", 0, 0, "cannot load the IMAP/SMTP account and WeChat binding");
+        goto done;
+    }
+    if (prepare_mail_config(mail_config, directory, &error) < 0)
+        goto done;
+    mailbox = mailbox_open(mail_config, &error);
+    wechat = wechat_open(wechat_config, &error);
+    if (!mailbox || !wechat)
+        goto done;
+    char binding[65], name[46];
+    if (store_binding(mailbox_identity(mailbox), mailbox_dotmail(mailbox), wechat_owner(wechat), binding) < 0) {
+        bridge_error(&error, "邮箱配置", 0, 0, "cannot identify the account state");
+        goto done;
+    }
+    snprintf(name, sizeof name, "bridge-%.24s.sqlite3", binding);
+    database = path_in(directory, name);
+    if (!database || sqlite3_open_v2(database, &store.db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
+        sqlite3_busy_timeout(store.db, 15000) != SQLITE_OK) {
+        bridge_error(&error, "SQLite", 0, 0, "cannot open the existing account state");
+        goto done;
+    }
+    if (!task) {
+        if (store_smtp_unknown(&store, &tasks) < 0) {
+            log_store(&runtime, &store);
+            goto done;
+        }
+        for (size_t i = 0; i < json_object_array_length(tasks); i++) {
+            json_object *entry = json_object_array_get_idx(tasks, i);
+            bytes_clear(&identifier);
+            if (mail_message_identifier(mailbox_account(mailbox), json_string(entry, "id"), &identifier) < 0) {
+                bridge_error(&error, "SMTP", 0, 0, "cannot derive the recorded task Message-ID");
+                goto done;
+            }
+            json_object *message_id = json_object_new_string((const char *)identifier.data);
+            json_object *status = json_object_new_string("unknown");
+            if (!message_id || !status) {
+                json_object_put(message_id);
+                json_object_put(status);
+                bridge_error(&error, "内存", 0, 0, "cannot display SMTP task state");
+                goto done;
+            }
+            int added = json_object_object_add(entry, "message_id", message_id);
+            if (added)
+                json_object_put(message_id);
+            int labelled = json_object_object_add(entry, "status", status);
+            if (labelled)
+                json_object_put(status);
+            if (added || labelled) {
+                bridge_error(&error, "内存", 0, 0, "cannot display SMTP task state");
+                goto done;
+            }
+        }
+        const char *display = json_object_to_json_string_ext(tasks, JSON_C_TO_STRING_PRETTY);
+        if (!display) {
+            bridge_error(&error, "内存", 0, 0, "cannot display SMTP task state");
+            goto done;
+        }
+        puts(display);
+        result = 0;
+        goto done;
+    }
+    if (confirmed) {
+        if (mail_message_identifier(mailbox_account(mailbox), task, &identifier) < 0) {
+            bridge_error(&error, "SMTP", 0, 0, "cannot derive task Message-ID");
+            goto done;
+        }
+        snprintf(name, sizeof name, "attachments-%.24s", binding);
+        spool_path = path_in(directory, name);
+        if (!spool_path || (mkdir(spool_path, 0700) < 0 && errno != EEXIST)) {
+            bridge_error(&error, "附件暂存", 0, 0, "cannot open account attachment storage");
+            goto done;
+        }
+        spool = spool_pool_open(spool_path, &error);
+        if (!spool)
+            goto done;
+    }
+    result = store_smtp_resolve(&store, task, confirmed ? (const char *)identifier.data : NULL);
+    if (result > 0) {
+        result = bridge_error(&error, "SMTP", 0, 0, "task is not awaiting SMTP confirmation");
+    } else if (result < 0) {
+        log_store(&runtime, &store);
+    } else {
+        if (spool && drain_cleanup(&store, spool, &error) < 0)
+            log_error(&runtime, &error);
+        puts(confirmed ? "SMTP task confirmed sent" : "SMTP task queued for retry");
+    }
+done:
+    if (result < 0 && error.service)
+        log_error(&runtime, &error);
+    json_object_put(tasks);
+    json_object_put(mail_config);
+    json_object_put(wechat_config);
+    bytes_clear(&identifier);
+    spool_pool_close(spool);
+    mailbox_close(mailbox);
+    wechat_close(wechat);
+    store_close(&store);
+    free(database);
+    free(spool_path);
+    if (fd >= 0)
+        close(fd);
+    return result;
+}
+
+static void usage(FILE *output)
+{
+    fputs("用法 wechat-dots-bridge --data-dir PATH [run]\n"
+          "     wechat-dots-bridge --data-dir PATH pending-smtp\n"
+          "     wechat-dots-bridge --data-dir PATH resolve-smtp TASK sent|retry\n", output);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
-        puts("用法 wechat-dots-bridge --data-dir PATH [run]");
+        usage(stdout);
         return 0;
     }
-    if ((argc != 3 && argc != 4) || strcmp(argv[1], "--data-dir") || !*argv[2] ||
-        (argc == 4 && strcmp(argv[3], "run"))) {
-        fputs("用法 wechat-dots-bridge --data-dir PATH [run]\n", stderr);
+    int run_mode = argc == 3 || (argc == 4 && !strcmp(argv[3], "run"));
+    int list_mode = argc == 4 && !strcmp(argv[3], "pending-smtp");
+    int resolve_mode = argc == 6 && !strcmp(argv[3], "resolve-smtp") && *argv[4] &&
+                       (!strcmp(argv[5], "sent") || !strcmp(argv[5], "retry"));
+    if ((!run_mode && !list_mode && !resolve_mode) || strcmp(argv[1], "--data-dir") || !*argv[2]) {
+        usage(stderr);
         return 2;
     }
     umask(0077);
@@ -1744,7 +2149,9 @@ int main(int argc, char **argv)
         fputs("ERROR 无法初始化 libcurl\n", stderr);
         return 1;
     }
-    int result = bridge(argv[2]);
+    int result = run_mode ? bridge(argv[2]) :
+                 smtp_recovery(argv[2], resolve_mode ? argv[4] : NULL,
+                                resolve_mode && !strcmp(argv[5], "sent"));
     curl_global_cleanup();
     return result ? 1 : 0;
 }

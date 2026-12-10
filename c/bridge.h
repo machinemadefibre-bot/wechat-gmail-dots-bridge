@@ -9,6 +9,7 @@ typedef struct {
     CURL *easy;
     CURLSH *share;
     double retry_at;
+    const char *ca_file;
 } HttpClient;
 
 typedef struct {

@@ -52,6 +52,8 @@ int store_set(Store *store, const char *key, const char *value);
 
 int store_receive(Store *store, const WeChat *wechat, json_object *result,
                   double now, int *accepted);
+int store_receive_tasks(Store *store, const WeChat *wechat, json_object *result,
+                         double now, int *accepted, int *queued);
 int store_next_task(Store *store, double now, Task *task, double *next_due);
 int store_task_files(Store *store, const char *task, json_object **descriptors);
 int store_task_pending(Store *store, const char *task, int unknown, double recheck, unsigned checks);
@@ -59,12 +61,17 @@ int store_task_begin(Store *store, const char *task, int64_t attempt_ms, double 
 int store_task_finish_at(Store *store, const char *task, const char *gmail_id, int64_t sent_ms);
 int store_task_finish(Store *store, const char *task, const char *gmail_id);
 int store_task_unavailable(Store *store, const char *task, size_t position);
+int store_smtp_unknown(Store *store, json_object **tasks);
+int store_smtp_resolve(Store *store, const char *task, const char *sent_id);
 void task_clear(Task *task);
 
 int store_reply_seen(Store *store, const char *gmail_id, int *seen);
 int store_reply(Store *store, const char *gmail_id, const Reply *reply);
 int store_reply_with_stages(Store *store, const char *gmail_id, const Reply *reply,
                             OutboxStage *stages, size_t stage_count);
+int store_reply_key(Store *store, const char *key, const char *source_id,
+                     const char *source_key, const Reply *reply, OutboxStage *stages,
+                     size_t stage_count);
 int store_release_stages(Store *store);
 int store_context(Store *store, Context *context);
 int store_next_delivery(Store *store, double now, const char *source,

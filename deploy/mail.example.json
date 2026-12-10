@@ -1,0 +1,21 @@
+{
+  "account": "bridge@example.com",
+  "dotmail": "assistant@example.com",
+  "authserv_id": "mx.example.com",
+  "sent_mailbox": "Sent",
+  "imap": {
+    "host": "imap.example.com",
+    "port": 993,
+    "tls": "implicit",
+    "mailbox": "INBOX",
+    "username": "bridge@example.com",
+    "password": "replace-with-app-password"
+  },
+  "smtp": {
+    "host": "smtp.example.com",
+    "port": 465,
+    "tls": "implicit",
+    "username": "bridge@example.com",
+    "password": "replace-with-app-password"
+  }
+}

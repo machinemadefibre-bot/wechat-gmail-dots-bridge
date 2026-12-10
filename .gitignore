@@ -4,6 +4,10 @@ __pycache__/
 .env*
 private/
 gmail.json
+mail.json
+mail-oauth2.json
+*.json.pending
+*.json.tmp-*
 wechat.json
 pubsub.json
 addresses.json
