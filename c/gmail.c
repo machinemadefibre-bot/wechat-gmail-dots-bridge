@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <iconv.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <libetpan/mailmime_content.h>
 #include <libetpan/mailmime_decode.h>
@@ -32,8 +33,12 @@ struct Gmail {
     char *refresh_token;
     char *account;
     char *dotmail;
+    char *label;
+    GmailCharge charge;
+    void *quota_context;
     char *access_token;
     int64_t access_deadline;
+    int64_t sent_ms;
 };
 
 typedef struct {
@@ -240,9 +245,80 @@ static int request_headers(struct curl_slist **headers, const char *token,
     return status ? -1 : 0;
 }
 
-static int request_json(HttpClient *http, const char *service, const char *method,
+static double monotonic_seconds(void)
+{
+    struct timespec stamp;
+    if (clock_gettime(CLOCK_MONOTONIC, &stamp))
+        return 0;
+    return (double)stamp.tv_sec + stamp.tv_nsec / 1e9;
+}
+
+static int quota_exhausted(const HttpResponse *response)
+{
+    if (response->status != 403)
+        return response->status == 429;
+    json_object *body = json_parse(response->body.data, response->body.len);
+    json_object *error = json_field(body, "error");
+    int limited = equal(json_string(error, "status"), "RESOURCE_EXHAUSTED");
+    json_object *causes = json_field(error, "errors");
+    size_t count = json_object_is_type(causes, json_type_array) ? json_object_array_length(causes) : 0;
+    for (size_t i = 0; !limited && i < count; i++) {
+        const char *reason = json_string(json_object_array_get_idx(causes, i), "reason");
+        limited = equal(reason, "rateLimitExceeded") || equal(reason, "userRateLimitExceeded") ||
+                  equal(reason, "dailyLimitExceeded") || equal(reason, "quotaExceeded");
+    }
+    json_object_put(body);
+    return limited;
+}
+
+static int google_rejected(HttpClient *http, const char *service, const HttpResponse *response,
+                           BridgeError *error)
+{
+    curl_off_t delay = 0;
+    if (http->easy)
+        curl_easy_getinfo(http->easy, CURLINFO_RETRY_AFTER, &delay);
+    if (delay > 0 || quota_exhausted(response)) {
+        http->retry_at = monotonic_seconds() + (delay > 0 ? (double)delay : 1);
+        return bridge_error(error, service, response->status, BRIDGE_RATE_LIMITED, "retry deferred by Google");
+    }
+    return bridge_error(error, service, response->status, 0, "request rejected");
+}
+
+static int google_ready(HttpClient *http, const char *service, BridgeError *error)
+{
+    if (http->retry_at > 0) {
+        if (monotonic_seconds() < http->retry_at)
+            return bridge_error(error, service, 429, BRIDGE_RATE_LIMITED, "waiting for Google quota");
+        http->retry_at = 0;
+    }
+    return 0;
+}
+
+static int response_object(const char *service, long http_status, const Bytes *body,
+                           json_object **result, BridgeError *error)
+{
+    JsonStatus details;
+    int rc = json_decode_status(body->data, body->len, result, &details);
+    if (rc == 0 && json_object_is_type(*result, json_type_object))
+        return 0;
+    json_object_put(*result);
+    *result = NULL;
+    /* BridgeError strings are borrowed. Never copy the URL, response, or mail headers. */
+    static _Thread_local char diagnostic[160];
+    const char *kind = !body->len ? "empty body" :
+                       body->len > INT_MAX ? "oversize" :
+                       rc == DECODE_NO_MEMORY ? "allocation failed" :
+                       !rc ? "not an object" :
+                       details.status == json_tokener_continue || details.status == json_tokener_error_parse_eof
+                           ? "truncated" : json_tokener_error_desc(details.status);
+    snprintf(diagnostic, sizeof diagnostic, "invalid JSON response (%s, bytes=%zu, offset=%zu)",
+             kind, body->len, details.end);
+    return bridge_error(error, service, http_status, 0, diagnostic);
+}
+
+int google_request_json(HttpClient *http, const char *service, const char *method,
                         const char *url, const char *token, const char *content_type,
-                        const Bytes *body, long timeout_ms, int non_replayable, json_object **result,
+                        const Bytes *body, long timeout_ms, int options, json_object **result,
                         BridgeError *error)
 {
     HttpResponse response = {0};
@@ -250,12 +326,14 @@ static int request_json(HttpClient *http, const char *service, const char *metho
     int status = -1;
     *result = NULL;
 
+    if (google_ready(http, service, error))
+        return -1;
     if (request_headers(&headers, token, content_type, body != NULL)) {
         bridge_error(error, service, 0, 0, "cannot build HTTP headers");
         goto cleanup;
     }
     /* libcurl borrows headers and body until this synchronous request returns. */
-    if ((non_replayable ? http_request_once : http_request)(
+    if (((options & GOOGLE_ONCE) ? http_request_once : http_request)(
             http, method, url, headers, body ? body->data : NULL, body ? body->len : 0,
             timeout_ms, &response, error)) {
         if (error)
@@ -263,17 +341,17 @@ static int request_json(HttpClient *http, const char *service, const char *metho
         goto cleanup;
     }
     if (response.status < 200 || response.status >= 300) {
-        bridge_error(error, service, response.status, 0, "request rejected");
+        google_rejected(http, service, &response, error);
         goto cleanup;
     }
-    json_object *parsed = json_parse(response.body.data, response.body.len);
-    if (!json_object_is_type(parsed, json_type_object)) {
-        json_object_put(parsed);
-        bridge_error(error, service, 0, 0, "invalid JSON response");
-        goto cleanup;
+    /* A sparse messages.list projection can yield 204 when no fields are present.
+       A 200 response must still contain a complete object, even for an empty list. */
+    if (response.status == 204 && !response.body.len && (options & GOOGLE_EMPTY_LIST)) {
+        *result = json_object_new_object();
+        status = *result ? 0 : bridge_error(error, service, response.status, 0, "cannot allocate empty list");
+    } else {
+        status = response_object(service, response.status, &response.body, result, error);
     }
-    *result = parsed;
-    status = 0;
 
 cleanup:
     curl_slist_free_all(headers);
@@ -288,7 +366,12 @@ Gmail *gmail_open(json_object *config, BridgeError *error)
     const char *refresh = json_string(config, "refresh_token");
     const char *account = json_string(config, "account");
     const char *dotmail = json_string(config, "dotmail");
+    json_object *value = NULL;
+    int filtered = !json_object_get_boolean(json_field(config, "sender_only")) &&
+                   json_object_object_get_ex(config, "label_id", &value);
+    const char *label = json_string(config, "label_id");
     if (!client_id || !*client_id || !secret || !*secret || !refresh || !*refresh ||
+        (filtered && (!label || !*label || strlen(label) != (size_t)json_object_get_string_len(value))) ||
         !mailbox_configured(account) || !mailbox_configured(dotmail)) {
         bridge_error(error, "Gmail", 0, 0, "invalid Gmail configuration");
         return NULL;
@@ -302,7 +385,7 @@ Gmail *gmail_open(json_object *config, BridgeError *error)
         gmail->account = strdup(account);
         gmail->dotmail = strdup(dotmail);
         if (gmail->client_id && gmail->client_secret && gmail->refresh_token &&
-            gmail->account && gmail->dotmail)
+            gmail->account && gmail->dotmail && (!filtered || !gmail_set_label(gmail, label)))
             return gmail;
     }
     gmail_close(gmail);
@@ -320,6 +403,7 @@ void gmail_close(Gmail *gmail)
     free(gmail->refresh_token);
     free(gmail->account);
     free(gmail->dotmail);
+    free(gmail->label);
     free(gmail->access_token);
     free(gmail);
 }
@@ -334,9 +418,35 @@ const char *gmail_dotmail(const Gmail *gmail)
     return gmail->dotmail;
 }
 
+const char *gmail_label(const Gmail *gmail)
+{
+    return gmail->label;
+}
+
+int gmail_set_label(Gmail *gmail, const char *id)
+{
+    char *copy = id && *id ? strdup(id) : NULL;
+    if (!copy)
+        return -1;
+    free(gmail->label);
+    gmail->label = copy;
+    return 0;
+}
+
+void gmail_use_quota(Gmail *gmail, GmailCharge charge, void *context)
+{
+    gmail->charge = charge;
+    gmail->quota_context = context;
+}
+
 int64_t gmail_refresh_at(const Gmail *gmail)
 {
     return gmail->access_deadline;
+}
+
+double gmail_retry_at(const Gmail *gmail)
+{
+    return gmail->http.retry_at;
 }
 
 void gmail_use_tls_cache(Gmail *gmail, CURLSH *cache)
@@ -360,15 +470,29 @@ void reply_clear(Reply *reply)
     *reply = (Reply){0};
 }
 
-static int64_t monotonic_seconds(void)
+int google_save_token(json_object *response, int64_t now, char **token, int64_t *deadline,
+                      BridgeError *error)
 {
-    struct timespec timepoint;
-    return clock_gettime(CLOCK_MONOTONIC, &timepoint) == 0 ? (int64_t)timepoint.tv_sec : 0;
+    const char *access = json_string(response, "access_token");
+    if (!header_safe(access))
+        return bridge_error(error, "Google OAuth", 0, 0, "invalid access token response");
+    char *replacement = strdup(access);
+    if (!replacement)
+        return bridge_error(error, "Google OAuth", 0, 0, "cannot retain access token");
+    json_object *expires = json_field(response, "expires_in");
+    int64_t lifetime = expires ? json_object_get_int64(expires) : 3600;
+    int64_t refresh_after = lifetime > 45 ? lifetime - 45 : (lifetime > 0 ? lifetime : 1);
+    free(*token);
+    *token = replacement;
+    *deadline = refresh_after > INT64_MAX - now ? INT64_MAX : now + refresh_after;
+    return 0;
 }
 
 int gmail_ensure_token(Gmail *gmail, BridgeError *error)
 {
-    int64_t now = monotonic_seconds();
+    if (google_ready(&gmail->http, "Gmail", error))
+        return -1;
+    int64_t now = (int64_t)monotonic_seconds();
     if (gmail->access_token && now < gmail->access_deadline)
         return 0;
 
@@ -383,33 +507,51 @@ int gmail_ensure_token(Gmail *gmail, BridgeError *error)
         bridge_error(error, "Google OAuth", 0, 0, "cannot build refresh request");
         goto cleanup;
     }
-    if (request_json(&gmail->http, "Google OAuth", "POST", token_url, NULL,
+    if (google_request_json(&gmail->http, "Google OAuth", "POST", token_url, NULL,
                      "Content-Type: application/x-www-form-urlencoded", &body,
                      20000, 0, &result, error))
         goto cleanup;
 
-    const char *access = json_string(result, "access_token");
-    if (!header_safe(access)) {
-        bridge_error(error, "Google OAuth", 0, 0, "invalid access token response");
-        goto cleanup;
-    }
-    char *replacement = strdup(access);
-    if (!replacement) {
-        bridge_error(error, "Google OAuth", 0, 0, "cannot retain access token");
-        goto cleanup;
-    }
-    json_object *expires = json_field(result, "expires_in");
-    int64_t lifetime = expires ? json_object_get_int64(expires) : 3600;
-    int64_t refresh_after = lifetime > 45 ? lifetime - 45 : (lifetime > 0 ? lifetime : 1);
-    free(gmail->access_token);
-    gmail->access_token = replacement;
-    gmail->access_deadline = refresh_after > INT64_MAX - now ? INT64_MAX : now + refresh_after;
-    status = 0;
+    status = google_save_token(result, now, &gmail->access_token, &gmail->access_deadline, error);
 
 cleanup:
     json_object_put(result);
     bytes_clear(&body);
     return status;
+}
+
+/* Charge actual REST attempts, including pagination, retries and unsuccessful responses. */
+typedef struct {
+    unsigned cost;
+    const char *service;
+} GmailRequest;
+
+static GmailRequest describe_request(const char *endpoint, const Parameter *params, size_t count)
+{
+    if (!strcmp(endpoint, "/history"))
+        return (GmailRequest){GMAIL_HISTORY, "Gmail history.list"};
+    if (!strcmp(endpoint, "/messages"))
+        return (GmailRequest){GMAIL_LIST, "Gmail messages.list"};
+    if (!strcmp(endpoint, "/watch"))
+        return (GmailRequest){GMAIL_WATCH, "Gmail watch"};
+    if (!strcmp(endpoint, "/messages/send"))
+        return (GmailRequest){GMAIL_SEND, "Gmail messages.send"};
+    if (!strcmp(endpoint, "/profile"))
+        return (GmailRequest){GMAIL_PROFILE, "Gmail getProfile"};
+    if (!strncmp(endpoint, "/labels/", 8))
+        return (GmailRequest){GMAIL_PROFILE, "Gmail labels.get"};
+    if (strstr(endpoint, "/attachments/"))
+        return (GmailRequest){GMAIL_ATTACHMENT, "Gmail attachments.get"};
+    for (size_t i = 0; i < count; i++)
+        if (!strcmp(params[i].name, "format") &&
+            (equal(params[i].value, "metadata") || equal(params[i].value, "minimal")))
+            return (GmailRequest){GMAIL_METADATA, "Gmail messages.get metadata"};
+    return (GmailRequest){GMAIL_BODY, "Gmail messages.get body"};
+}
+
+static int reserve_request(Gmail *gmail, GmailRequest request, int upload, BridgeError *error)
+{
+    return gmail->charge ? gmail->charge(gmail->quota_context, request.cost, upload, error) : 0;
 }
 
 static int gmail_request(Gmail *gmail, const char *endpoint, const Parameter *params,
@@ -433,10 +575,15 @@ static int gmail_request(Gmail *gmail, const char *endpoint, const Parameter *pa
         int attempts = body ? 1 : 2;
         BridgeError local_error = {0};
         BridgeError *reported = error ? error : &local_error;
+        GmailRequest request = describe_request(endpoint, params, count);
+        int options = upload ? GOOGLE_ONCE : !strcmp(endpoint, "/messages") ? GOOGLE_EMPTY_LIST : 0;
         do {
-            status = request_json(&gmail->http, "Gmail", body ? "POST" : "GET",
+            status = reserve_request(gmail, request, upload, reported);
+            if (status)
+                break;
+            status = google_request_json(&gmail->http, request.service, body ? "POST" : "GET",
                                   (const char *)url.data, gmail->access_token, content_type,
-                                  body, upload ? 60000 : 20000, upload, result, reported);
+                                  body, upload ? 60000 : 20000, options, result, reported);
             if (!status || reported->http_status != 401)
                 break;
             gmail->access_deadline = 0;
@@ -464,14 +611,14 @@ static int gmail_stream_request(Gmail *gmail, const char *endpoint, const Parame
         request_headers(&headers, gmail->access_token, upload ? "Content-Type: message/rfc822" : NULL,
                         upload)) {
         status = bridge_error(error, upload ? "Gmail MIME" : "Gmail", 0, 0, "cannot build media request");
-    } else {
+    } else if (!(status = reserve_request(gmail, describe_request(endpoint, params, count), upload, error))) {
         status = http_transfer(&gmail->http, upload ? "POST" : "GET", (const char *)url.data,
                                headers, upload_size, reader, source, writer, sink, 60000,
                                response, error);
         if (response->status == 401)
             gmail->access_deadline = 0;
         if (!status && (response->status < 200 || response->status >= 300))
-            status = bridge_error(error, "Gmail", response->status, 0, "media request rejected");
+            status = google_rejected(&gmail->http, "Gmail", response, error);
     }
     curl_slist_free_all(headers);
     bytes_clear(&url);
@@ -487,6 +634,95 @@ int gmail_check_account(Gmail *gmail, BridgeError *error)
     int matches = equal(json_string(result, "emailAddress"), gmail->account);
     json_object_put(result);
     return matches ? 0 : bridge_error(error, "Gmail", 0, 0, "authorized Gmail account differs");
+}
+
+uint64_t gmail_history_id(const char *decimal)
+{
+    uint64_t value = 0;
+    if (!decimal || !*decimal)
+        return 0;
+    for (; *decimal; decimal++) {
+        unsigned digit = (unsigned char)*decimal - (unsigned)'0';
+        if (digit > 9 || value > (UINT64_MAX - digit) / 10)
+            return 0;
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+int gmail_check_label(Gmail *gmail, BridgeError *error)
+{
+    if (!gmail->label)
+        return 0;
+    char *encoded = http_escape(gmail->label);
+    Bytes endpoint = {0};
+    json_object *response = NULL;
+    const Parameter fields[] = {{"fields", "id"}};
+    int rc;
+    if (!encoded || append_format(&endpoint, "/labels/%s", encoded)) {
+        rc = bridge_error(error, "Gmail label", 0, 0, "cannot build label request");
+    } else {
+        rc = gmail_request(gmail, (const char *)endpoint.data, fields, 1, NULL, 0, &response, error);
+        const char *id = json_string(response, "id");
+        if (!rc && (!id || strcmp(id, gmail->label)))
+            rc = bridge_error(error, "Gmail label", 0, 0, "label mismatch");
+        if (rc && error)
+            error->service = "Gmail label";
+    }
+    free(encoded);
+    bytes_clear(&endpoint);
+    json_object_put(response);
+    return rc;
+}
+
+int gmail_watch(Gmail *gmail, const char *topic, uint64_t *history, int64_t *expires_ms,
+                BridgeError *error)
+{
+    json_object *name = json_object_new_string(topic);
+    const char *quoted = name ? json_object_to_json_string_ext(name, JSON_C_TO_STRING_PLAIN) : NULL;
+    json_object *label = gmail->label ? json_object_new_string(gmail->label) : NULL;
+    const char *filter = label ? json_object_to_json_string_ext(label, JSON_C_TO_STRING_PLAIN) : NULL;
+    Bytes body = {0};
+    json_object *response = NULL;
+    int rc;
+    if (!quoted || (gmail->label && !filter) ||
+        (filter ? append_format(&body, "{\"topicName\":%s,\"labelIds\":[%s],\"labelFilterBehavior\":\"INCLUDE\"}",
+                                quoted, filter) : append_format(&body, "{\"topicName\":%s}", quoted))) {
+        rc = bridge_error(error, "Gmail watch", 0, 0, "cannot build watch request");
+    } else if ((rc = gmail_request(gmail, "/watch", NULL, 0, &body, 0, &response, error)) == 0) {
+        *history = gmail_history_id(json_string(response, "historyId"));
+        uint64_t expiry = gmail_history_id(json_string(response, "expiration"));
+        if (!*history || !expiry || expiry > INT64_MAX)
+            rc = bridge_error(error, "Gmail watch", 0, 0, "invalid watch response");
+        else
+            *expires_ms = (int64_t)expiry;
+    }
+    if (rc && error)
+        error->service = "Gmail watch";
+    json_object_put(response);
+    bytes_clear(&body);
+    json_object_put(name);
+    json_object_put(label);
+    return rc;
+}
+
+int gmail_history(Gmail *gmail, uint64_t start, const char *page, json_object **result,
+                  BridgeError *error)
+{
+    char cursor[21];
+    snprintf(cursor, sizeof cursor, "%" PRIu64, start);
+    const Parameter params[] = {
+        {"startHistoryId", cursor}, {"historyTypes", "messageAdded"}, {"pageToken", page},
+        {"labelId", gmail->label}, {"historyTypes", gmail->label ? "labelAdded" : NULL},
+        {"fields", gmail->label ? "nextPageToken,historyId,history(messagesAdded(message(id,labelIds)),"
+                                 "labelsAdded(message(id,labelIds),labelIds))"
+                               : "nextPageToken,historyId,history(messagesAdded(message(id)))"}
+    };
+    int rc = gmail_request(gmail, "/history", params, sizeof params / sizeof params[0],
+                           NULL, 0, result, error);
+    if (rc && error && error->http_status == 404)
+        error->remote_code = BRIDGE_HISTORY_EXPIRED;
+    return rc;
 }
 
 static int message_identifier(Gmail *gmail, const char *id, Bytes *value)
@@ -632,12 +868,24 @@ static int build_message(Gmail *gmail, const char *task_id, const char *body,
     return count ? message_end(mail) : 0;
 }
 
-static const Parameter media_upload[] = {{"uploadType", "media"}, {"fields", "id"}};
+static const Parameter media_upload[] = {{"uploadType", "media"}, {"fields", "id,internalDate"}};
+
+static int64_t internal_date(json_object *message)
+{
+    uint64_t ms = gmail_history_id(json_string(message, "internalDate"));
+    return ms <= INT64_MAX ? (int64_t)ms : 0;
+}
+
+int64_t gmail_sent_ms(const Gmail *gmail)
+{
+    return gmail->sent_ms;
+}
 
 int gmail_send(Gmail *gmail, const char *task_id, const char *text,
                const Attachment *files, size_t count, char **sent_id, BridgeError *error)
 {
     *sent_id = NULL;
+    gmail->sent_ms = 0;
     Bytes mail = {0};
     char storage[BRIDGE_TEXT_CAPACITY];
     bytes_use_fixed(&mail, storage, sizeof(storage));
@@ -653,6 +901,8 @@ int gmail_send(Gmail *gmail, const char *task_id, const char *text,
         const char *id = json_string(result, "id");
         if (!id || !*id || !(*sent_id = strdup(id)))
             status = bridge_error(error, "Gmail", 0, 0, "sent message identifier unavailable");
+        else
+            gmail->sent_ms = internal_date(result);
     }
 
 cleanup:
@@ -803,6 +1053,7 @@ int gmail_send_staged(Gmail *gmail, const char *task_id, const char *text,
     if (!count)
         return gmail_send(gmail, task_id, text, NULL, 0, sent_id, error);
     *sent_id = NULL;
+    gmail->sent_ms = 0;
     MimeStream stream = {0};
     HttpResponse response = {0};
     int status = -1;
@@ -810,12 +1061,15 @@ int gmail_send_staged(Gmail *gmail, const char *task_id, const char *text,
         bridge_error(error, "Gmail MIME", 0, 0, "cannot assemble staged message");
     } else if (!gmail_stream_request(gmail, "/messages/send", media_upload, 2, stream.length,
                                      read_mime_stream, &stream, NULL, NULL, &response, error)) {
-        json_object *result = json_parse(response.body.data, response.body.len);
-        const char *id = json_string(result, "id");
-        if (stream.position == stream.length && id && *id && (*sent_id = strdup(id)))
-            status = 0;
-        else
-            bridge_error(error, "Gmail", 0, 0, "sent message identifier unavailable");
+        json_object *result = NULL;
+        if (!response_object("Gmail messages.send", response.status, &response.body, &result, error)) {
+            const char *id = json_string(result, "id");
+            if (stream.position == stream.length && id && *id && (*sent_id = strdup(id))) {
+                gmail->sent_ms = internal_date(result);
+                status = 0;
+            } else
+                bridge_error(error, "Gmail messages.send", response.status, 0, "sent message identifier unavailable");
+        }
         json_object_put(result);
     }
     response_clear(&response);
@@ -828,7 +1082,7 @@ static int list_messages(Gmail *gmail, const char *query, const char *page_token
 {
     const Parameter params[] = {
         {"q", query}, {"pageToken", page_token}, {"labelIds", label},
-        {"fields", "messages(id),nextPageToken"},
+        {"fields", "messages(id),nextPageToken,resultSizeEstimate"},
     };
     return gmail_request(gmail, "/messages", params, sizeof(params) / sizeof(params[0]),
                          NULL, 0, result, error);
@@ -837,6 +1091,14 @@ static int list_messages(Gmail *gmail, const char *query, const char *page_token
 int gmail_list(Gmail *gmail, const char *query, const char *page_token,
                json_object **result, BridgeError *error)
 {
+    return list_messages(gmail, query, page_token, gmail->label, result, error);
+}
+
+int gmail_list_before_filter(Gmail *gmail, const char *query, const char *page_token,
+                             json_object **result, BridgeError *error)
+{
+    if (!query || !*query)
+        return bridge_error(error, "Gmail", 0, 0, "sender query missing");
     return list_messages(gmail, query, page_token, NULL, result, error);
 }
 
@@ -1152,6 +1414,21 @@ static int authentic_dot_domain(Span results, const char *configured_domain)
     return dmarc || dkim;
 }
 
+int gmail_has_label(const json_object *entry, const char *id)
+{
+    json_object *labels = json_field(entry, "labelIds");
+    if (!json_object_is_type(labels, json_type_array))
+        return 0;
+    size_t count = json_object_array_length(labels);
+    for (size_t i = 0; i < count; ++i) {
+        json_object *item = json_object_array_get_idx(labels, i);
+        if (json_object_is_type(item, json_type_string) && !strcmp(id, json_object_get_string(item)) &&
+            strlen(id) == (size_t)json_object_get_string_len(item))
+            return 1;
+    }
+    return 0;
+}
+
 static int excluded_reply(const json_object *message)
 {
     json_object *labels = json_field(message, "labelIds");
@@ -1169,15 +1446,20 @@ static int excluded_reply(const json_object *message)
     return 0;
 }
 
-int gmail_metadata(Gmail *gmail, const char *message_id, int64_t *authenticated_received_ms,
-                   BridgeError *error)
+static int inspect_message(Gmail *gmail, const char *message_id, int64_t *authenticated_received_ms,
+                           int64_t *internal_ms, const char *label, BridgeError *error)
 {
     *authenticated_received_ms = 0;
+    if (internal_ms)
+        *internal_ms = 0;
     json_object *message = NULL;
     if (get_metadata(gmail, message_id, &message, error))
         return -1;
     if (!message)
         return 0;
+    int64_t timestamp = internal_date(message);
+    if (internal_ms)
+        *internal_ms = timestamp;
     if (excluded_reply(message)) {
         json_object_put(message);
         return 0;
@@ -1194,22 +1476,39 @@ int gmail_metadata(Gmail *gmail, const char *message_id, int64_t *authenticated_
         recipients = header_addresses(headers, "To", gmail->account);
     if (senders.total == 1 && senders.matching == 1 && recipients.matching &&
         authentic_dot_domain(local_authentication_results(headers), strrchr(gmail->dotmail, '@') + 1)) {
-        const char *value = json_string(message, "internalDate");
-        char *end = NULL;
-        errno = 0;
-        long long timestamp = value ? strtoll(value, &end, 10) : 0;
-        if (timestamp <= 0 || errno || !end || *end)
+        if (timestamp == 0)
             status = bridge_error(error, "Gmail", 0, 0, "invalid message receive time");
+        else if (label && !gmail_has_label(message, label))
+            status = GMAIL_LABEL_PENDING;
         else
-            *authenticated_received_ms = (int64_t)timestamp;
+            *authenticated_received_ms = timestamp;
     }
     json_object_put(message);
     return status;
 }
 
+int gmail_inspect_message(Gmail *gmail, const char *message_id, int64_t *authenticated_received_ms,
+                          int64_t *internal_ms, BridgeError *error)
+{
+    return inspect_message(gmail, message_id, authenticated_received_ms, internal_ms, gmail->label, error);
+}
+
+int gmail_inspect_before_filter(Gmail *gmail, const char *message_id, int64_t *received_ms,
+                               BridgeError *error)
+{
+    return inspect_message(gmail, message_id, received_ms, NULL, NULL, error);
+}
+
+int gmail_metadata(Gmail *gmail, const char *message_id, int64_t *authenticated_received_ms,
+                   BridgeError *error)
+{
+    return gmail_inspect_message(gmail, message_id, authenticated_received_ms, NULL, error) < 0 ? -1 : 0;
+}
+
 int gmail_recover(Gmail *gmail, const char *task_id, char **sent_id, BridgeError *error)
 {
     *sent_id = NULL;
+    gmail->sent_ms = 0;
     Bytes identifier = {0};
     Bytes query = {0};
     json_object *page = NULL;
@@ -1239,6 +1538,8 @@ int gmail_recover(Gmail *gmail, const char *task_id, char **sent_id, BridgeError
             int match = actual && !strcmp(actual, (const char *)identifier.data) &&
                         header_addresses(headers, "From", gmail->account).matching &&
                         header_addresses(headers, "To", gmail->dotmail).matching;
+            if (match)
+                gmail->sent_ms = internal_date(message);
             json_object_put(message);
             if (match) {
                 *sent_id = strdup(id);
@@ -2599,9 +2900,7 @@ static int get_full_reply(Gmail *gmail, const char *id, json_object **message, i
     } else if (response.status == 404) {
         status = 0;
     } else if (!status) {
-        *message = json_parse(full.data.data, full.data.len);
-        if (!json_object_is_type(*message, json_type_object))
-            status = bridge_error(error, "Gmail", 0, 0, "invalid MIME message response");
+        status = response_object("Gmail messages.get full", response.status, &full.data, message, error);
     }
     bytes_clear(&full.data);
     bytes_clear(&endpoint);

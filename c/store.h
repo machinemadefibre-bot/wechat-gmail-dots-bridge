@@ -15,6 +15,7 @@ typedef struct {
     Bytes text_buffer;
     int unknown;
     unsigned checks;
+    int64_t attempt_ms;
 } Task;
 
 typedef struct {
@@ -54,6 +55,8 @@ int store_receive(Store *store, const WeChat *wechat, json_object *result,
 int store_next_task(Store *store, double now, Task *task, double *next_due);
 int store_task_files(Store *store, const char *task, json_object **descriptors);
 int store_task_pending(Store *store, const char *task, int unknown, double recheck, unsigned checks);
+int store_task_begin(Store *store, const char *task, int64_t attempt_ms, double recheck);
+int store_task_finish_at(Store *store, const char *task, const char *gmail_id, int64_t sent_ms);
 int store_task_finish(Store *store, const char *task, const char *gmail_id);
 int store_task_unavailable(Store *store, const char *task, size_t position);
 void task_clear(Task *task);

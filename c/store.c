@@ -316,6 +316,19 @@ int store_set(Store *store, const char *key, const char *value)
     return done(stmt, bind_text(stmt, 1, key) | bind_text(stmt, 2, value));
 }
 
+/* Record event time in the same transaction as the corresponding task or reply. */
+static int advance_timestamp(Store *store, const char *key, int64_t ms)
+{
+    if (ms <= 0)
+        return 0;
+    sqlite3_stmt *stmt = NULL;
+    if (prepare(store, &stmt, "INSERT INTO state(key,value) VALUES (?1,?2) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+                             "WHERE CAST(state.value AS INTEGER) < ?2") < 0)
+        return -1;
+    return done(stmt, bind_text(stmt, 1, key) | sqlite3_bind_int64(stmt, 2, ms));
+}
+
 static int migrated(Store *store)
 {
     sqlite3_stmt *stmt = NULL;
@@ -354,6 +367,9 @@ int store_initialize(Store *store, const char *transport, int64_t now_ms)
         "CREATE TABLE IF NOT EXISTS wx_inbound(source TEXT PRIMARY KEY);"
         "CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,text TEXT,status TEXT NOT NULL,"
         "gmail_id TEXT UNIQUE,recheck_at REAL NOT NULL DEFAULT 0,checks INTEGER NOT NULL DEFAULT 0);"
+        "CREATE TRIGGER IF NOT EXISTS bridge_attempt_done AFTER UPDATE OF status ON tasks "
+        "WHEN OLD.status='unknown' AND NEW.status<>'unknown' BEGIN "
+        "DELETE FROM state WHERE key='mail_attempt:'||NEW.id; END;"
         "CREATE TABLE IF NOT EXISTS gmail_replies(id TEXT PRIMARY KEY);"
         "CREATE TABLE IF NOT EXISTS staged_cleanup(key TEXT PRIMARY KEY);"
         "CREATE TABLE IF NOT EXISTS task_files(task_id TEXT NOT NULL,position INTEGER NOT NULL,"
@@ -644,7 +660,8 @@ int store_next_task(Store *store, double now, Task *task, double *next_due)
     *next_due = INFINITY;
     sqlite3_stmt *stmt = NULL;
     if (prepare(store, &stmt,
-        "SELECT id,text,status,checks,recheck_at FROM tasks WHERE status IN ('queued','unknown') "
+        "SELECT id,text,status,checks,recheck_at,(SELECT value FROM state WHERE key='mail_attempt:'||tasks.id) "
+        "FROM tasks WHERE status IN ('queued','unknown') "
         "ORDER BY recheck_at>?1,CASE WHEN recheck_at>?1 THEN recheck_at ELSE 0 END,rowid LIMIT 1") < 0)
         return -1;
     int rc = sqlite3_bind_double(stmt, 1, now);
@@ -655,6 +672,7 @@ int store_next_task(Store *store, double now, Task *task, double *next_due)
         *next_due = sqlite3_column_double(stmt, 4);
         if (*next_due <= now) {
             task->checks = (unsigned)sqlite3_column_int64(stmt, 3);
+            task->attempt_ms = sqlite3_column_int64(stmt, 5);
             const uint8_t *status = sqlite3_column_text(stmt, 2);
             task->unknown = status && !strcmp((const char *)status, "unknown");
             if (read_text(stmt, 0, &task->id) < 0 ||
@@ -713,6 +731,19 @@ int store_task_pending(Store *store, const char *task, int unknown, double reche
               sqlite3_bind_int64(stmt, 3, checks) | bind_text(stmt, 4, task));
 }
 
+int store_task_begin(Store *store, const char *task, int64_t attempt_ms, double recheck)
+{
+    if (execute(store, "BEGIN IMMEDIATE") < 0)
+        return -1;
+    int result = store_task_pending(store, task, 1, recheck, 0);
+    sqlite3_stmt *stmt = NULL;
+    if (result == 0)
+        result = prepare(store, &stmt, "INSERT OR REPLACE INTO state(key,value) VALUES ('mail_attempt:'||?,?)");
+    if (result == 0)
+        result = done(stmt, bind_text(stmt, 1, task) | sqlite3_bind_int64(stmt, 2, attempt_ms));
+    return finish(store, result);
+}
+
 static int update_task_finish(Store *store, const char *task, const char *gmail_id)
 {
     sqlite3_stmt *stmt = NULL;
@@ -726,7 +757,7 @@ static int update_task_finish(Store *store, const char *task, const char *gmail_
     return done(stmt, bind_text(stmt, 1, gmail_id) | bind_text(stmt, 2, task));
 }
 
-int store_task_finish(Store *store, const char *task, const char *gmail_id)
+int store_task_finish_at(Store *store, const char *task, const char *gmail_id, int64_t sent_ms)
 {
     if (!gmail_id)
         return update_task_finish(store, task, NULL);
@@ -734,6 +765,8 @@ int store_task_finish(Store *store, const char *task, const char *gmail_id)
         return -1;
     sqlite3_stmt *stmt = NULL;
     int result = update_task_finish(store, task, gmail_id);
+    if (result == 0)
+        result = advance_timestamp(store, "mail_sent_ms", sent_ms);
     if (result == 0) {
         result = prepare(store, &stmt,
             "INSERT OR IGNORE INTO staged_cleanup SELECT 't-'||task_id||'-'||position FROM task_files WHERE task_id=?");
@@ -746,6 +779,11 @@ int store_task_finish(Store *store, const char *task, const char *gmail_id)
             result = done(stmt, bind_text(stmt, 1, task));
     }
     return finish(store, result);
+}
+
+int store_task_finish(Store *store, const char *task, const char *gmail_id)
+{
+    return store_task_finish_at(store, task, gmail_id, 0);
 }
 
 int store_task_unavailable(Store *store, const char *task, size_t position)
@@ -836,7 +874,9 @@ static int enqueue_reply(Store *store, const char *gmail_id, const Reply *reply,
         result = enqueue(stmt, gmail_id, (const uint8_t *)"", 0, reply->files[i].name, i, stage);
     }
     sqlite3_finalize(stmt);
-    return index == stage_count ? result : -1;
+    if (result < 0 || index != stage_count)
+        return -1;
+    return reply->text.len || reply->count ? advance_timestamp(store, "mail_reply_ms", reply->received_ms) : 0;
 }
 
 int store_reply_with_stages(Store *store, const char *gmail_id, const Reply *reply,

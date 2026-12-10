@@ -5,6 +5,7 @@ __pycache__/
 private/
 gmail.json
 wechat.json
+pubsub.json
 addresses.json
 client*.json
 *.sqlite3*

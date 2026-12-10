@@ -1,6 +1,7 @@
 #include "bridge.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -119,7 +120,7 @@ static const uint8_t base64_value[256] = {
 int bytes_base64_decode(const char *text, size_t len, Bytes *dest)
 {
     if (reserve(dest, (len / 4) * 3 + 3) < 0)
-        return -1;
+        return DECODE_NO_MEMORY;
     const uint8_t *input = (const uint8_t *)text;
     uint8_t *output = dest->data;
     size_t offset = 0;
@@ -195,20 +196,44 @@ const char *json_string(const json_object *object, const char *key)
     return json_object_is_type(value, json_type_string) ? json_object_get_string(value) : NULL;
 }
 
-json_object *json_parse(const void *data, size_t len)
+int json_decode_status(const void *data, size_t len, json_object **result, JsonStatus *details)
 {
+    *result = NULL;
+    if (details)
+        *details = (JsonStatus){0};
     if (!data || len > INT_MAX)
-        return NULL;
+        return -1;
     json_tokener *tokener = json_tokener_new();
     if (!tokener)
-        return NULL;
+        return DECODE_NO_MEMORY;
     json_tokener_set_flags(tokener, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+    errno = 0;
     json_object *object = json_tokener_parse_ex(tokener, data, (int)len);
-    if (json_tokener_get_error(tokener) != json_tokener_success) {
-        json_object_put(object);
-        object = NULL;
-    }
+    int no_memory = errno == ENOMEM;
+    enum json_tokener_error status = json_tokener_get_error(tokener);
+    if (details)
+        *details = (JsonStatus){status, json_tokener_get_parse_end(tokener)};
+#if JSON_C_VERSION_NUM >= 0x001100
+    no_memory |= status == json_tokener_error_memory;
+#endif
     json_tokener_free(tokener);
+    if (no_memory || status != json_tokener_success) {
+        json_object_put(object);
+        return no_memory ? DECODE_NO_MEMORY : -1;
+    }
+    *result = object;
+    return 0;
+}
+
+int json_decode(const void *data, size_t len, json_object **result)
+{
+    return json_decode_status(data, len, result, NULL);
+}
+
+json_object *json_parse(const void *data, size_t len)
+{
+    json_object *object;
+    json_decode(data, len, &object);
     return object;
 }
 

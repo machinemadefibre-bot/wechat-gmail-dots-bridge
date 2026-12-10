@@ -15,16 +15,21 @@
 #include <time.h>
 #include <unistd.h>
 
-enum Job { RECEIVE, SUBMIT, COLLECT, DELIVER, JOB_COUNT };
+enum Job { RECEIVE, SUBMIT, COLLECT, DELIVER, LISTEN, JOB_COUNT };
 
 enum {
     SEARCH_OVERLAP = 3600,
     REPLY_WINDOW = 86400,
-    MAIL_ACTIVE_INTERVAL = 2,
-    MAIL_IDLE_INTERVAL = 8,
+    MAIL_ACTIVE_HZ = 10,
+    MAIL_IDLE_INTERVAL = 1,
     MAIL_ACTIVE_WINDOW = 120,
+    MAIL_RECONCILE_INTERVAL = 600,
+    QUOTA_SECONDS = 60,
+    QUOTA_PER_MINUTE = 6000,
     RECHECK_INTERVAL = 12
 };
+
+#define MAIL_ACTIVE_INTERVAL (1.0 / MAIL_ACTIVE_HZ)
 
 typedef struct {
     /* Account configs are only used on the main thread while opening each provider. */
@@ -35,7 +40,28 @@ typedef struct {
     atomic_int failed;
     uint64_t revision[JOB_COUNT];
     double active_until;
+    int64_t sent_ms, reply_ms;
+    int mail_mode;
+    double report_at;
+    uint64_t completed_checks;
+    uint64_t quota_limit;
+    struct {
+        double expires;
+        uint64_t units, baseline;
+    } quota[QUOTA_SECONDS + 1];
+    int sender_only;
+    PubSub *subscriber;
+    int pull_live;
+    int notice_pending;
+    uint64_t notice_history;
+    uint64_t notice_generation;
 } Runtime;
+
+typedef struct {
+    Store *store;
+    const char *task;
+    int64_t started_ms;
+} Submission;
 
 typedef struct {
     Runtime *runtime;
@@ -46,6 +72,11 @@ typedef struct {
     uint8_t text[BRIDGE_TEXT_CAPACITY + 1];
     int gmail_checked;
     int stages_pending;
+    int scope_changed;
+    int64_t catchup_until;
+    Submission *submission;
+    uint64_t rechecking_from;
+    int primary_available;
 } Worker;
 
 typedef struct {
@@ -153,25 +184,171 @@ static uint64_t revision(Runtime *runtime, enum Job job)
     return current;
 }
 
-static void wake_jobs(Runtime *runtime, unsigned jobs, int active_mail)
+/* The server can finish a lookup before acknowledging a concurrent send, or vice versa. */
+static void update_mail_window(Runtime *runtime, int64_t sent_ms, int64_t reply_ms,
+                               int64_t wall_ms, double now)
+{
+    if (reply_ms > runtime->reply_ms)
+        runtime->reply_ms = reply_ms;
+    if (sent_ms > runtime->sent_ms) {
+        runtime->sent_ms = sent_ms;
+        double age = wall_ms > sent_ms ? (double)(wall_ms - sent_ms) / 1000.0 : 0;
+        runtime->active_until = age < MAIL_ACTIVE_WINDOW ? now + (MAIL_ACTIVE_WINDOW - age) : 0;
+    }
+    if (runtime->reply_ms >= runtime->sent_ms)
+        runtime->active_until = 0;
+}
+
+static int restore_mail_window(Runtime *runtime, Store *store)
+{
+    char *sent = NULL, *reply = NULL;
+    int rc = store_get(store, "mail_sent_ms", &sent);
+    if (rc == 0)
+        rc = store_get(store, "mail_reply_ms", &reply);
+    uint64_t s = gmail_history_id(sent), r = gmail_history_id(reply);
+    if (rc == 0 && s <= INT64_MAX && r <= INT64_MAX)
+        update_mail_window(runtime, (int64_t)s, (int64_t)r, unix_ms(), monotonic());
+    free(sent);
+    free(reply);
+    return rc;
+}
+
+static void wake_jobs(Runtime *runtime, unsigned jobs, int64_t sent_ms, int64_t reply_ms)
 {
     pthread_mutex_lock(&runtime->mutex);
     for (unsigned job = 0; job < JOB_COUNT; job++) {
         if (jobs & (1u << job))
             runtime->revision[job]++;
     }
-    if (active_mail)
-        runtime->active_until = monotonic() + MAIL_ACTIVE_WINDOW;
+    if (sent_ms || reply_ms)
+        update_mail_window(runtime, sent_ms, reply_ms, unix_ms(), monotonic());
     pthread_cond_broadcast(&runtime->wake);
     pthread_mutex_unlock(&runtime->mutex);
 }
 
-static double next_mail_interval(Runtime *runtime)
+/* A bucket expires 60 seconds after its last charge. The extra slot avoids reusing a live bucket. */
+static double quota_snapshot(Runtime *runtime, double now, uint64_t *used, uint64_t *baseline)
+{
+    double next = now + QUOTA_SECONDS;
+    *used = *baseline = 0;
+    for (size_t i = 0; i <= QUOTA_SECONDS; ++i) {
+        if (runtime->quota[i].expires <= now) {
+            runtime->quota[i].units = runtime->quota[i].baseline = 0;
+        } else {
+            *used += runtime->quota[i].units;
+            *baseline += runtime->quota[i].baseline;
+            if (runtime->quota[i].expires < next)
+                next = runtime->quota[i].expires;
+        }
+    }
+    return next;
+}
+
+static double mail_interval(uint64_t limit, uint64_t used, uint64_t baseline, unsigned cost,
+                            double release_after, int active)
+{
+    /* Protect sends and replies. For a fallback list, a full two-minute reserve can exceed
+       a minute's entire allowance, so reserve one rolling minute of fast probes instead. */
+    const unsigned traffic = GMAIL_SEND + GMAIL_METADATA + GMAIL_BODY + GMAIL_ATTACHMENT;
+    uint64_t ordinary = (uint64_t)cost * QUOTA_SECONDS;
+    uint64_t fast = ordinary * MAIL_ACTIVE_HZ;
+    uint64_t window = (uint64_t)cost * MAIL_ACTIVE_WINDOW * MAIL_ACTIVE_HZ;
+    uint64_t budget = limit;
+    if (!active || limit >= traffic + fast)
+        budget = limit > traffic ? limit - traffic : 0;
+    if (!active && budget >= window + ordinary)
+        budget -= window;
+    else if (!active && budget >= fast + ordinary)
+        budget -= fast;
+
+    /* A steady stream of probes replaces itself as the window rolls. Discount it once,
+       while counting every page, retry, send, metadata fetch and attachment separately. */
+    uint64_t extra = used > baseline ? used - baseline : 0;
+    double interval = release_after;
+    if (budget >= cost && used <= budget - cost && extra < budget) {
+        double paced = (double)ordinary / (double)(budget - extra);
+        if (paced < interval)
+            interval = paced;
+    }
+    double minimum = active ? MAIL_ACTIVE_INTERVAL : MAIL_IDLE_INTERVAL;
+    return interval > minimum ? interval : minimum;
+}
+
+static double next_mail_interval(Runtime *runtime, int watch_live)
 {
     pthread_mutex_lock(&runtime->mutex);
-    double interval = monotonic() < runtime->active_until ? MAIL_ACTIVE_INTERVAL : MAIL_IDLE_INTERVAL;
+    double now = monotonic();
+    uint64_t used, baseline;
+    double release = quota_snapshot(runtime, now, &used, &baseline);
+    int active = now < runtime->active_until;
+    int pending = watch_live && runtime->notice_pending;
+    int urgent = active || pending;
+    double interval = mail_interval(runtime->quota_limit, used, baseline,
+                                    watch_live ? GMAIL_HISTORY : GMAIL_LIST, release - now, urgent);
+    int slow = interval > (urgent ? MAIL_ACTIVE_INTERVAL : MAIL_IDLE_INTERVAL);
+    int mode = (active ? 1 : 2) + (slow ? 2 : 0);
+    int changed = runtime->mail_mode != mode;
+    runtime->mail_mode = mode;
+    if (!runtime->report_at)
+        runtime->report_at = now;
+    double elapsed = now - runtime->report_at;
+    int report = elapsed >= QUOTA_SECONDS;
+    double rate = 0;
+    if (report) {
+        rate = (double)runtime->completed_checks / elapsed;
+        runtime->completed_checks = 0;
+        runtime->report_at = now;
+    }
+    ++runtime->completed_checks;
     pthread_mutex_unlock(&runtime->mutex);
+    if (changed)
+        fprintf(stderr, "INFO Gmail %s%s，补查间隔 %.2f 秒，近一分钟本进程估算 %" PRIu64 "/%" PRIu64 " 单位\n",
+                active ? "等待回信" : "常规查信", slow ? "，配额余量较低" : "", interval, used, runtime->quota_limit);
+    if (report)
+        fprintf(stderr, "INFO Gmail 实际同步 %.2f 次/秒，近一分钟本进程估算 %" PRIu64 "/%" PRIu64 " 单位\n",
+                rate, used, runtime->quota_limit);
     return interval;
+}
+
+/* A single blocking pull holds one batch until a scan reaches its watermark. */
+static void pull_state(Runtime *runtime, int available, int has_batch, uint64_t history)
+{
+    pthread_mutex_lock(&runtime->mutex);
+    int changed = available != runtime->pull_live;
+    runtime->pull_live = available;
+    if (has_batch) {
+        runtime->notice_pending = 1;
+        runtime->notice_history = history;
+        runtime->notice_generation++;
+    }
+    if (changed || has_batch) {
+        runtime->revision[COLLECT]++;
+        pthread_cond_broadcast(&runtime->wake);
+    }
+    pthread_mutex_unlock(&runtime->mutex);
+    if (changed && running(runtime))
+        fprintf(stderr, "INFO Gmail Pub/Sub pull %s\n", available ? "已连接" : "暂时中断，已启用补查");
+}
+
+static uint64_t observe_mail(Runtime *runtime, uint64_t *generation)
+{
+    pthread_mutex_lock(&runtime->mutex);
+    uint64_t revision_at_start = runtime->revision[COLLECT];
+    *generation = runtime->notice_generation;
+    pthread_mutex_unlock(&runtime->mutex);
+    return revision_at_start;
+}
+
+static void confirm_notice(Runtime *runtime, uint64_t through, uint64_t generation)
+{
+    pthread_mutex_lock(&runtime->mutex);
+    if (runtime->notice_pending && generation == runtime->notice_generation &&
+        (runtime->sender_only || through >= runtime->notice_history)) {
+        runtime->notice_pending = 0;
+        runtime->revision[LISTEN]++;
+        pthread_cond_broadcast(&runtime->wake);
+    }
+    pthread_mutex_unlock(&runtime->mutex);
 }
 
 static void wait_for_work(Runtime *runtime, enum Job job, uint64_t observed, double deadline)
@@ -194,6 +371,54 @@ static void wait_for_work(Runtime *runtime, enum Job job, uint64_t observed, dou
     pthread_mutex_unlock(&runtime->mutex);
 }
 
+static int reserve_quota(Runtime *runtime, unsigned cost, int primary, BridgeError *error)
+{
+    if (cost > runtime->quota_limit)
+        return bridge_error(error, "Gmail", 0, BRIDGE_NOT_SUBMITTED, "request exceeds quota_per_minute");
+    int waiting = 0;
+    while (running(runtime)) {
+        pthread_mutex_lock(&runtime->mutex);
+        double now = monotonic();
+        uint64_t used, baseline;
+        double release = quota_snapshot(runtime, now, &used, &baseline);
+        if (used <= runtime->quota_limit - cost) {
+            size_t slot = (uint64_t)now % (QUOTA_SECONDS + 1);
+            runtime->quota[slot].expires = now + QUOTA_SECONDS;
+            runtime->quota[slot].units += cost;
+            if (primary)
+                runtime->quota[slot].baseline += cost;
+            pthread_mutex_unlock(&runtime->mutex);
+            return 0;
+        }
+        pthread_mutex_unlock(&runtime->mutex);
+        if (!waiting)
+            fprintf(stderr, "INFO Gmail 等待分钟额度释放，本进程估算 %" PRIu64 "/%" PRIu64 " 单位\n",
+                    used, runtime->quota_limit);
+        waiting = 1;
+        wait_for_work(runtime, JOB_COUNT, 0, release);
+    }
+    return bridge_error(error, "Gmail", 0, BRIDGE_NOT_SUBMITTED, "stopped before request");
+}
+
+static int before_request(void *context, unsigned cost, int sending, BridgeError *error)
+{
+    Worker *worker = context;
+    int primary = worker->primary_available && (cost == GMAIL_HISTORY || cost == GMAIL_LIST);
+    if (reserve_quota(worker->runtime, cost, primary, error))
+        return -1;
+    if (primary)
+        worker->primary_available = 0;
+    if (sending) {
+        /* Log the attempt after waiting for quota, but before Gmail can receive any bytes. */
+        Submission *send = worker->submission;
+        int64_t started_ms = unix_ms();
+        if (!send || store_task_begin(send->store, send->task, started_ms, wall() + RECHECK_INTERVAL))
+            return bridge_error(error, "SQLite", 0, BRIDGE_NOT_SUBMITTED, "cannot record submission");
+        send->started_ms = started_ms;
+    }
+    return 0;
+}
+
 static double on_wall(double deadline)
 {
     if (!isfinite(deadline))
@@ -205,6 +430,55 @@ static double on_wall(double deadline)
 static unsigned backoff(unsigned delay)
 {
     return delay < 60 ? delay * 2 : 120;
+}
+
+static double retry_deadline(unsigned delay, double resume_at)
+{
+    double local = monotonic() + delay;
+    return local > resume_at ? local : resume_at;
+}
+
+static void listen_mail(Runtime *runtime)
+{
+    unsigned delay = 2;
+    int first_ack = 1;
+    while (running(runtime)) {
+        double started = monotonic();
+        uint64_t observed = revision(runtime, LISTEN), history = 0;
+        json_object *ack = NULL;
+        BridgeError error = {0};
+        int rc = pubsub_pull(runtime->subscriber, &ack, &history, &error);
+        if (rc == 0) {
+            pull_state(runtime, 1, ack != NULL, history);
+            if (ack) {
+                /* A stale/redelivered hint or a slow Gmail scan must not block later batches forever. */
+                wait_for_work(runtime, LISTEN, observed, monotonic() + 30);
+                pthread_mutex_lock(&runtime->mutex);
+                int confirmed = !runtime->notice_pending;
+                runtime->notice_pending = 0;
+                pthread_mutex_unlock(&runtime->mutex);
+                if (confirmed && running(runtime)) {
+                    rc = pubsub_ack(runtime->subscriber, ack, &error);
+                    if (rc == 0 && history && first_ack) {
+                        fprintf(stderr, "INFO Gmail Pub/Sub 首批通知已同步并确认\n");
+                        first_ack = 0;
+                    }
+                }
+            } else {
+                /* Re-arm immediately after a long pull. Avoid a busy loop on immediate empty replies. */
+                wait_for_work(runtime, JOB_COUNT, 0, started + 1);
+            }
+        }
+        json_object_put(ack);
+        if (rc == 0) {
+            delay = 2;
+        } else {
+            pull_state(runtime, 0, 0, 0);
+            log_error(runtime, &error);
+            wait_for_work(runtime, JOB_COUNT, 0, retry_deadline(delay, pubsub_retry_at(runtime->subscriber)));
+            delay = backoff(delay);
+        }
+    }
 }
 
 static double retry_at(unsigned attempts)
@@ -248,7 +522,7 @@ static void receive_wechat(Worker *worker, Store *store)
         json_object_put(response);
         if (rc == 0) {
             if (accepted)
-                wake_jobs(runtime, (1u << SUBMIT) | (1u << DELIVER) | (1u << COLLECT), 0);
+                wake_jobs(runtime, (1u << SUBMIT) | (1u << DELIVER) | (1u << COLLECT), 0, 0);
             delay = 2;
         } else {
             wait_for_work(runtime, JOB_COUNT, 0, monotonic() + (error.remote_code == -14 ? 3600 : delay));
@@ -339,11 +613,15 @@ static int download_task_files(Worker *worker, Store *store, const Task *task, T
     return result;
 }
 
-static int accept_sent(Worker *worker, Store *store, const char *task, const char *message_id)
+static int accept_sent(Worker *worker, Store *store, const char *task, const char *message_id,
+                       int64_t attempt_ms)
 {
-    int result = store_task_finish(store, task, message_id);
+    int64_t sent_ms = gmail_sent_ms(worker->gmail);
+    if (!sent_ms)
+        sent_ms = attempt_ms;
+    int result = store_task_finish_at(store, task, message_id, sent_ms);
     if (result == 0)
-        wake_jobs(worker->runtime, 1u << COLLECT, 1);
+        wake_jobs(worker->runtime, 1u << COLLECT, sent_ms, 0);
     return result;
 }
 
@@ -353,7 +631,7 @@ static int reconcile_task(Worker *worker, Store *store, const Task *task)
     char *sent = NULL;
     if (check_gmail(worker, &error) < 0 || gmail_recover(worker->gmail, task->id, &sent, &error) < 0)
         log_error(worker->runtime, &error);
-    int rc = sent ? accept_sent(worker, store, task->id, sent)
+    int rc = sent ? accept_sent(worker, store, task->id, sent, task->attempt_ms)
                   : store_task_pending(store, task->id, 1, retry_at(task->checks), task->checks + 1);
     if (sent && rc == 0)
         cleanup_staged(worker, store);
@@ -385,19 +663,20 @@ static int submit_task(Worker *worker, Store *store, const Task *task)
         goto done;
     }
 
-    /* Persist the reconciliation state before a request can reach Gmail. */
-    result = store_task_pending(store, task->id, 1, wall() + RECHECK_INTERVAL, 0);
-    if (result < 0)
-        goto done;
-    if (gmail_send_staged(worker->gmail, task->id, task->text ? task->text : "", files.files,
-                          files.count, &sent, &error) == 0 && sent) {
-        result = accept_sent(worker, store, task->id, sent);
+    Submission submission = {.store = store, .task = task->id};
+    worker->submission = &submission;
+    int rc = gmail_send_staged(worker->gmail, task->id, task->text ? task->text : "", files.files,
+                               files.count, &sent, &error);
+    worker->submission = NULL;
+    result = 0;
+    if (rc == 0 && sent) {
+        result = accept_sent(worker, store, task->id, sent, submission.started_ms);
         completed = result == 0;
         goto done;
     }
     log_error(worker->runtime, &error);
     long status = error.http_status;
-    if (status == 401 || status == 403 || status == 429 ||
+    if (!submission.started_ms || status == 401 || status == 403 || status == 429 ||
         (error.service && !strcmp(error.service, "Gmail MIME")))
         result = store_task_pending(store, task->id, 0, retry_at(task->checks), task->checks + 1);
     else if (status == 400 || status == 404 || status == 413 || status == 422)
@@ -431,7 +710,7 @@ static void submit_tasks(Worker *worker, Store *store)
                 delay = 2;
             } else {
                 log_error(runtime, &error);
-                refresh_retry = monotonic() + delay;
+                refresh_retry = retry_deadline(delay, gmail_retry_at(worker->gmail));
                 delay = backoff(delay);
             }
         }
@@ -463,6 +742,8 @@ typedef struct {
     Mail *items;
     size_t count;
     size_t capacity;
+    json_object *checked;
+    int label_pending;
 } MailBatch;
 
 static int add_mail(MailBatch *batch, const char *id, int64_t received)
@@ -499,6 +780,7 @@ static void clear_mail(MailBatch *batch)
     for (size_t i = 0; i < batch->count; i++)
         free(batch->items[i].id);
     free(batch->items);
+    json_object_put(batch->checked);
 }
 
 static int read_cursor(Store *store, int64_t *begin_ms, double *since)
@@ -527,29 +809,107 @@ static int read_cursor(Store *store, int64_t *begin_ms, double *since)
     return rc;
 }
 
-static int collect_page(Worker *worker, Store *store, int64_t begin_ms, json_object *page,
-                        MailBatch *batch, BridgeError *error)
+enum MailSource { MAIL_SEARCH, MAIL_HISTORY, MAIL_MAILBOX, MAIL_LABELED, MAIL_CATCHUP, MAIL_SENDER_BACKFILL };
+
+static int remember_event(MailBatch *batch, const char *id)
 {
-    json_object *messages = json_field(page, "messages");
+    if (!batch->checked && !(batch->checked = json_object_new_object()))
+        return -1;
+    if (json_object_object_get_ex(batch->checked, id, NULL))
+        return 1;
+    return json_object_object_add(batch->checked, id, NULL);
+}
+
+static int collect_messages(Worker *worker, Store *store, int64_t begin_ms, json_object *messages,
+                            enum MailSource source, int *at_start, MailBatch *batch, BridgeError *error)
+{
     if (!messages)
         return 0;
     if (!json_object_is_type(messages, json_type_array))
         return bridge_error(error, "Gmail", 0, 0, "邮件列表格式无效");
     size_t count = json_object_array_length(messages);
     for (size_t i = 0; i < count && running(worker->runtime); i++) {
-        const char *id = json_string(json_object_array_get_idx(messages, i), "id");
-        if (!id || !*id)
+        json_object *entry = json_object_array_get_idx(messages, i);
+        int event = source == MAIL_HISTORY || source == MAIL_LABELED;
+        json_object *message = event ? json_field(entry, "message") : entry;
+        const char *label = gmail_label(worker->gmail);
+        if (source == MAIL_LABELED && (!label || !gmail_has_label(entry, label)))
             continue;
+        if (source == MAIL_HISTORY && label && json_field(message, "labelIds") &&
+            !gmail_has_label(message, label))
+            continue;
+        const char *id = json_string(message, "id");
+        if (!id || !*id) {
+            if (source != MAIL_SEARCH)
+                return bridge_error(error, "Gmail", 0, 0, "邮件标识不可读");
+            continue;
+        }
+        if (event && label) {
+            int repeated = remember_event(batch, id);
+            if (repeated < 0)
+                return bridge_error(error, "内存", 0, 0, "无法记录邮件变更");
+            if (repeated)
+                continue;
+        }
         int seen = 0;
         if (store_reply_seen(store, id, &seen) < 0)
             return bridge_error(error, "SQLite", 0, 0, "无法查询已接收邮件");
         if (seen)
             continue;
-        int64_t received = 0;
-        if (gmail_metadata(worker->gmail, id, &received, error) < 0)
-            return -1;
+        int64_t received = 0, internal = 0;
+        if (source == MAIL_CATCHUP) {
+            if (gmail_inspect_before_filter(worker->gmail, id, &received, error))
+                return -1;
+            if (received >= worker->catchup_until)
+                continue;
+        } else {
+            int status = gmail_inspect_message(worker->gmail, id, &received, &internal, error);
+            if (status < 0)
+                return -1;
+            if (status == GMAIL_LABEL_PENDING && internal > begin_ms)
+                batch->label_pending = 1;
+        }
+        /* messages.list is newest first by Gmail internalDate. A deleted entry has no date. */
+        if (source == MAIL_MAILBOX && internal > 0 && internal <= begin_ms) {
+            *at_start = 1;
+            break;
+        }
         if (received > begin_ms && add_mail(batch, id, received) < 0)
             return bridge_error(error, "内存", 0, 0, "无法记录待处理邮件");
+    }
+    return 0;
+}
+
+static int collect_page(Worker *worker, Store *store, int64_t begin_ms, json_object *page,
+                        enum MailSource source, uint64_t start, uint64_t *through, int *at_start,
+                        MailBatch *batch, BridgeError *error)
+{
+    if (source != MAIL_HISTORY)
+        return collect_messages(worker, store, begin_ms, json_field(page, "messages"), source,
+                                at_start, batch, error);
+    const char *next = json_string(page, "nextPageToken");
+    if (!next || !*next) {
+        *through = gmail_history_id(json_string(page, "historyId"));
+        if (*through < start)
+            return bridge_error(error, "Gmail history", 0, 0, "invalid mailbox history watermark");
+    }
+    json_object *records = json_field(page, "history");
+    if (!records)
+        return 0;
+    if (!json_object_is_type(records, json_type_array))
+        return bridge_error(error, "Gmail history", 0, 0, "invalid history records");
+    size_t count = json_object_array_length(records);
+    for (size_t i = 0; i < count; i++) {
+        json_object *record = json_object_array_get_idx(records, i);
+        if (!json_object_is_type(record, json_type_object))
+            return bridge_error(error, "Gmail history", 0, 0, "invalid history record");
+        if (collect_messages(worker, store, begin_ms, json_field(record, "messagesAdded"), source,
+                             at_start, batch, error))
+            return -1;
+        if (gmail_label(worker->gmail) &&
+            collect_messages(worker, store, begin_ms, json_field(record, "labelsAdded"), MAIL_LABELED,
+                             at_start, batch, error))
+            return -1;
     }
     return 0;
 }
@@ -577,7 +937,7 @@ static int release_stages(Worker *worker, Store *store, BridgeError *error)
     if (store_release_stages(store) < 0)
         return bridge_error(error, "SQLite", 0, 0, "无法释放已登记的回信附件");
     worker->stages_pending = 0;
-    wake_jobs(worker->runtime, 1u << DELIVER, 0);
+    wake_jobs(worker->runtime, 1u << DELIVER, 0, 0);
     return 0;
 }
 
@@ -616,13 +976,19 @@ static int queue_reply(Worker *worker, Store *store, const char *id, const Reply
         }
     }
 
+    /* This connection belongs exclusively to the collector. INSERT OR IGNORE leaves its count unchanged. */
+    sqlite3_int64 before = sqlite3_total_changes64(store->db);
     int rc = count ? store_reply_with_stages(store, id, reply, stages, count) : store_reply(store, id, reply);
     if (rc < 0) {
         free(stages);
         return bridge_error(error, "SQLite", 0, 0, "无法保存待发送邮件");
     }
+    if (sqlite3_total_changes64(store->db) == before) {
+        free(stages);
+        return 0;
+    }
     if (reply->text.len || reply->count)
-        wake_jobs(worker->runtime, 1u << DELIVER, 0);
+        wake_jobs(worker->runtime, 1u << DELIVER, 0, reply->received_ms);
     if (count) {
         worker->stages_pending = 1;
         stage_inline_files(worker, id, reply, stages, count);
@@ -643,6 +1009,7 @@ static int deliver_mail(Worker *worker, Store *store, MailBatch *batch, BridgeEr
         Reply reply = {0};
         bytes_use_fixed(&reply.text, worker->text, sizeof worker->text);
         int rc = gmail_read_reply(worker->gmail, mail->id, &reply, error);
+        reply.received_ms = mail->received;
         if (rc < 0 && error->remote_code == BRIDGE_SOURCE_UNAVAILABLE)
             rc = 0;
         if (rc == 0)
@@ -654,7 +1021,8 @@ static int deliver_mail(Worker *worker, Store *store, MailBatch *batch, BridgeEr
     return 0;
 }
 
-static int scan_mail(Worker *worker, Store *store, BridgeError *error)
+static int scan_mail(Worker *worker, Store *store, enum MailSource source, uint64_t start,
+                     uint64_t *through, BridgeError *error)
 {
     double started = wall(), since = 0;
     int64_t begin_ms = 0;
@@ -662,24 +1030,38 @@ static int scan_mail(Worker *worker, Store *store, BridgeError *error)
         return -1;
     if (read_cursor(store, &begin_ms, &since) < 0)
         return bridge_error(error, "SQLite", 0, 0, "邮件游标不可读");
-    int width = snprintf(NULL, 0, "from:%s after:%" PRId64, gmail_dotmail(worker->gmail), (int64_t)since);
-    char *query = width >= 0 ? malloc((size_t)width + 1) : NULL;
-    if (!query)
-        return bridge_error(error, "内存", 0, 0, "无法生成邮件查询");
-    snprintf(query, (size_t)width + 1, "from:%s after:%" PRId64, gmail_dotmail(worker->gmail), (int64_t)since);
+    char *query = NULL;
+    if (source == MAIL_SEARCH || source == MAIL_CATCHUP || source == MAIL_SENDER_BACKFILL) {
+        char before[48] = {0};
+        int64_t after = source == MAIL_SENDER_BACKFILL ? begin_ms / 1000 : (int64_t)since;
+        if (source == MAIL_CATCHUP)
+            snprintf(before, sizeof before, " before:%" PRId64, worker->catchup_until / 1000 + 1);
+        int width = snprintf(NULL, 0, "from:%s after:%" PRId64 "%s", gmail_dotmail(worker->gmail),
+                             after, before);
+        query = width >= 0 ? malloc((size_t)width + 1) : NULL;
+        if (!query)
+            return bridge_error(error, "内存", 0, 0, "无法生成邮件查询");
+        snprintf(query, (size_t)width + 1, "from:%s after:%" PRId64 "%s", gmail_dotmail(worker->gmail),
+                 after, before);
+    }
 
     MailBatch batch = {0};
     char *page_token = NULL;
-    int result = 0;
+    int result = 0, at_start = 0;
     do {
         if (!running(worker->runtime))
             break;
         json_object *page = NULL;
-        result = gmail_list(worker->gmail, query, page_token, &page, error);
+        if (source == MAIL_HISTORY)
+            result = gmail_history(worker->gmail, start, page_token, &page, error);
+        else if (source == MAIL_CATCHUP)
+            result = gmail_list_before_filter(worker->gmail, query, page_token, &page, error);
+        else
+            result = gmail_list(worker->gmail, query, page_token, &page, error);
         if (result == 0)
-            result = collect_page(worker, store, begin_ms, page, &batch, error);
+            result = collect_page(worker, store, begin_ms, page, source, start, through, &at_start, &batch, error);
         const char *next = json_string(page, "nextPageToken");
-        if (result == 0 && next && *next) {
+        if (result == 0 && !at_start && next && *next) {
             if (page_token && !strcmp(page_token, next)) {
                 result = bridge_error(error, "Gmail", 0, 0, "分页游标重复");
             } else {
@@ -698,8 +1080,25 @@ static int scan_mail(Worker *worker, Store *store, BridgeError *error)
     free(query);
     if (result == 0 && running(worker->runtime))
         result = deliver_mail(worker, store, &batch, error);
+    int pending = batch.label_pending;
     clear_mail(&batch);
-    if (result == 0 && running(worker->runtime) && started - SEARCH_OVERLAP > since) {
+    if (result == 0 && running(worker->runtime) && source == MAIL_HISTORY) {
+        /* Labels can arrive before message metadata. Keep the durable cursor and retry the delta.
+           If the views still disagree, check current label membership to distinguish a removal. */
+        if (pending && worker->rechecking_from != start) {
+            worker->rechecking_from = start;
+            *through = start;
+        } else {
+            worker->rechecking_from = 0;
+            if (pending)
+                result = scan_mail(worker, store, MAIL_MAILBOX, 0, NULL, error);
+        }
+    } else if (pending && result == 0 && source == MAIL_MAILBOX) {
+        return bridge_error(error, "Gmail label", 0, 0, "label metadata pending");
+    }
+    /* Keep the search overlap on restart without forcing a WAL write on every fast probe. */
+    if (source != MAIL_HISTORY && source != MAIL_CATCHUP && result == 0 && running(worker->runtime) &&
+        started - SEARCH_OVERLAP >= since + MAIL_RECONCILE_INTERVAL) {
         char checkpoint[40];
         snprintf(checkpoint, sizeof checkpoint, "%.3f", started - SEARCH_OVERLAP);
         if (store_set(store, "mail_since", checkpoint) < 0)
@@ -708,19 +1107,215 @@ static int scan_mail(Worker *worker, Store *store, BridgeError *error)
     return result;
 }
 
+typedef struct {
+    double renew_at;
+    double label_check_at;
+    double reconcile_at;
+    double history_retry;
+    unsigned renew_delay;
+    unsigned history_delay;
+    int registered;
+} MailWatch;
+
+/* Keep the previously verified scope if an OAuth reauthorization rewrote the private config. */
+static int restore_scope(Worker *worker, Store *store, int64_t started_ms)
+{
+    char *mode = NULL;
+    if (store_get(store, "gmail_sender_only", &mode))
+        return -1;
+    int prior_sender = mode && !strcmp(mode, "1");
+    free(mode);
+    const char *label = gmail_label(worker->gmail);
+    if (worker->runtime->sender_only || (!label && prior_sender)) {
+        worker->runtime->sender_only = 1;
+        if (!prior_sender && store_set(store, "gmail_sender_only", "1"))
+            return -1;
+        fprintf(stderr, "INFO Gmail 仅按指定发件人查信\n");
+        return 0;
+    }
+    char *saved = NULL;
+    int result = store_get(store, "gmail_label_id", &saved);
+    if (!result && !label && saved) {
+        result = gmail_set_label(worker->gmail, saved);
+    } else if (!result && label && (prior_sender || !saved || strcmp(saved, label))) {
+        int64_t begin_ms = 0;
+        double since = 0;
+        result = read_cursor(store, &begin_ms, &since);
+        worker->scope_changed = 1;
+        if (begin_ms < started_ms)
+            worker->catchup_until = started_ms;
+    }
+    free(saved);
+    return result;
+}
+
+static int prepare_scope(Worker *worker, Store *store, MailWatch *watch, BridgeError *error)
+{
+    const char *label = gmail_label(worker->gmail);
+    if (!label)
+        return 0;
+    if (monotonic() >= watch->label_check_at) {
+        if (check_gmail(worker, error) || gmail_check_label(worker->gmail, error))
+            return -1;
+        watch->label_check_at = monotonic() + 86400;
+        fprintf(stderr, "INFO Gmail 已核验专用收件标签\n");
+    }
+    if (!worker->scope_changed)
+        return 0;
+    if (worker->catchup_until && scan_mail(worker, store, MAIL_CATCHUP, 0, NULL, error))
+        return -1;
+    if (!running(worker->runtime))
+        return -1;
+    /* Reset the old scope's anchor first. A crash between writes can only repeat the catch-up. */
+    if (store_set(store, "gmail_history_id", "0") || store_set(store, "gmail_label_id", label) ||
+        store_set(store, "gmail_sender_only", "0"))
+        return bridge_error(error, "SQLite", 0, 0, "无法保存收件标签");
+    worker->scope_changed = 0;
+    return 0;
+}
+
+static int renew_watch(Worker *worker, MailWatch *watch, uint64_t *anchor)
+{
+    BridgeError error = {0};
+    int64_t expires = 0;
+    if (!gmail_watch(worker->gmail, pubsub_topic(worker->runtime->subscriber), anchor, &expires, &error)) {
+        double remaining = ((double)expires - (double)unix_ms()) / 1000.0;
+        if (remaining > 0) {
+            double renewal = remaining / 2;
+            watch->renew_at = monotonic() + (renewal < 86400 ? renewal : 86400);
+            watch->registered = 1;
+            watch->renew_delay = 2;
+            fprintf(stderr, "INFO Gmail watch 已登记，续订已安排\n");
+            return 0;
+        }
+        bridge_error(&error, "Gmail watch", 0, 0, "expired watch response");
+    }
+    log_error(worker->runtime, &error);
+    *anchor = 0;
+    watch->registered = 0;
+    watch->renew_at = monotonic() + watch->renew_delay;
+    watch->renew_delay = backoff(watch->renew_delay);
+    return -1;
+}
+
+static int save_history(Store *store, uint64_t head, BridgeError *error)
+{
+    char value[21];
+    snprintf(value, sizeof value, "%" PRIu64, head);
+    if (store_set(store, "gmail_history_id", value) < 0)
+        return bridge_error(error, "SQLite", 0, 0, "无法保存 Gmail 历史游标");
+    return 0;
+}
+
+static int advance_history(Worker *worker, Store *store, uint64_t start, uint64_t *through,
+                           BridgeError *error)
+{
+    uint64_t head = 0;
+    int rc = scan_mail(worker, store, MAIL_HISTORY, start, &head, error);
+    if (rc == 0 && running(worker->runtime)) {
+        if (head != start)
+            rc = save_history(store, head, error);
+        if (rc == 0)
+            *through = head;
+    }
+    return rc;
+}
+
+static int reconcile_mail(Worker *worker, Store *store, MailWatch *watch, enum MailSource source,
+                          BridgeError *error)
+{
+    int rc = scan_mail(worker, store, source, 0, NULL, error);
+    if (rc == 0)
+        watch->reconcile_at = monotonic() + MAIL_RECONCILE_INTERVAL;
+    return rc;
+}
+
+static int sync_mail(Worker *worker, Store *store, MailWatch *watch, uint64_t *through,
+                     int *watch_live, BridgeError *error)
+{
+    if (prepare_scope(worker, store, watch, error))
+        return -1;
+    if (worker->runtime->sender_only) {
+        /* A sender query has no history watermark. Notifications only wake this overlapping
+           search. Replay the same sender from the durable start to cover late search indexing. */
+        if (check_gmail(worker, error))
+            return -1;
+        if (worker->runtime->subscriber && monotonic() >= watch->renew_at) {
+            uint64_t ignored = 0;
+            renew_watch(worker, watch, &ignored);
+        }
+        if (monotonic() >= watch->reconcile_at)
+            return reconcile_mail(worker, store, watch, MAIL_SENDER_BACKFILL, error);
+        return scan_mail(worker, store, MAIL_SEARCH, 0, NULL, error);
+    }
+    if (!worker->runtime->subscriber)
+        return reconcile_mail(worker, store, watch, MAIL_SEARCH, error);
+    if (check_gmail(worker, error))
+        return -1;
+    uint64_t anchor = 0;
+    if (monotonic() >= watch->renew_at)
+        renew_watch(worker, watch, &anchor);
+    if (!watch->registered || monotonic() < watch->history_retry)
+        return reconcile_mail(worker, store, watch, MAIL_SEARCH, error);
+    char *saved = NULL;
+    if (store_get(store, "gmail_history_id", &saved))
+        return bridge_error(error, "SQLite", 0, 0, "无法读取 Gmail 历史游标");
+    uint64_t start = gmail_history_id(saved);
+    free(saved);
+    int rc = start ? advance_history(worker, store, start, through, error) : -1;
+    if (!start || (rc && error->remote_code == BRIDGE_HISTORY_EXPIRED)) {
+        /* Enumerate the mailbox itself before installing a new history anchor. Sender search can lag. */
+        if (!anchor && renew_watch(worker, watch, &anchor))
+            return reconcile_mail(worker, store, watch, MAIL_SEARCH, error);
+        if (reconcile_mail(worker, store, watch, MAIL_MAILBOX, error))
+            return -1;
+        if (!running(worker->runtime))
+            return 0;
+        if (save_history(store, anchor, error))
+            return -1;
+        rc = advance_history(worker, store, anchor, through, error);
+    }
+    if (rc) {
+        if (error->remote_code == BRIDGE_RATE_LIMITED)
+            return -1;
+        log_error(worker->runtime, error);
+        watch->history_retry = monotonic() + watch->history_delay;
+        watch->history_delay = backoff(watch->history_delay);
+        return reconcile_mail(worker, store, watch, MAIL_SEARCH, error);
+    }
+    watch->history_delay = 2;
+    *watch_live = 1;
+    return monotonic() >= watch->reconcile_at ? reconcile_mail(worker, store, watch, MAIL_SEARCH, error) : 0;
+}
+
 static void collect_replies(Worker *worker, Store *store)
 {
     Runtime *runtime = worker->runtime;
+    MailWatch watch = {.renew_delay = 2, .history_delay = 2};
     unsigned delay = 2;
     while (running(runtime)) {
-        uint64_t observed = revision(runtime, COLLECT);
+        uint64_t generation, through = 0;
+        uint64_t observed = observe_mail(runtime, &generation);
+        double started = monotonic();
+        int watch_live = 0;
+        worker->primary_available = 1;
         BridgeError error = {0};
-        if (scan_mail(worker, store, &error) == 0) {
+        if (sync_mail(worker, store, &watch, &through, &watch_live, &error) == 0) {
             delay = 2;
-            wait_for_work(runtime, COLLECT, observed, monotonic() + next_mail_interval(runtime));
+            if ((watch_live || runtime->sender_only) && running(runtime))
+                confirm_notice(runtime, through, generation);
+            double now = monotonic();
+            double deadline = started + next_mail_interval(runtime, watch_live);
+            if (runtime->subscriber && watch.renew_at < deadline)
+                deadline = watch.renew_at;
+            if (watch_live && watch.reconcile_at < deadline)
+                deadline = watch.reconcile_at;
+            if (watch.history_retry > now && watch.history_retry < deadline)
+                deadline = watch.history_retry;
+            wait_for_work(runtime, COLLECT, observed, deadline);
         } else {
             log_error(runtime, &error);
-            wait_for_work(runtime, JOB_COUNT, 0, monotonic() + delay);
+            wait_for_work(runtime, JOB_COUNT, 0, retry_deadline(delay, gmail_retry_at(worker->gmail)));
             delay = backoff(delay);
         }
     }
@@ -859,6 +1454,10 @@ static void send_replies(Worker *worker, Store *store)
 static void *work(void *argument)
 {
     Worker *worker = argument;
+    if (worker->job == LISTEN) {
+        listen_mail(worker->runtime);
+        return NULL;
+    }
     Store store = {0};
     if (store_open(&store, worker->runtime->database) < 0) {
         log_store(worker->runtime, &store);
@@ -907,21 +1506,23 @@ static int run(Runtime *runtime, Worker workers[JOB_COUNT])
     int status = pthread_sigmask(SIG_BLOCK, &signals, NULL);
     size_t count = 0;
     pthread_t threads[JOB_COUNT];
-    while (status == 0 && count < JOB_COUNT) {
+    size_t jobs = runtime->subscriber ? JOB_COUNT : LISTEN;
+    while (status == 0 && count < jobs) {
         status = pthread_create(&threads[count], NULL, work, &workers[count]);
         if (status == 0)
             ++count;
     }
     if (status == 0) {
-        fprintf(stderr, "INFO 微信与 Dotmail 转发服务已启动\n");
+        fprintf(stderr, "INFO 微信与 Dotmail 转发服务已启动，Gmail %s\n",
+                runtime->subscriber ? "Pub/Sub 正在连接" : "定时查收");
         int signal = 0;
         while ((status = sigwait(&signals, &signal)) == 0 && signal == SIGUSR1)
-            wake_jobs(runtime, 1u << COLLECT, 1);
+            wake_jobs(runtime, 1u << COLLECT, 0, 0);
     }
 
     atomic_store_explicit(&runtime->stopped, 1, memory_order_relaxed);
     http_interrupt();
-    wake_jobs(runtime, 0, 0);
+    wake_jobs(runtime, 0, 0, 0);
     for (size_t i = 0; i < count; i++)
         pthread_join(threads[i], NULL);
     pthread_cond_destroy(&runtime->wake);
@@ -943,10 +1544,12 @@ static char *path_in(const char *directory, const char *file)
     return path;
 }
 
-static json_object *read_config(const char *directory, const char *name)
+static json_object *read_config(const char *directory, const char *name, int *missing)
 {
     char *filename = path_in(directory, name);
     FILE *file = filename ? fopen(filename, "rb") : NULL;
+    if (missing)
+        *missing = filename && !file && errno == ENOENT;
     free(filename);
     if (!file)
         return NULL;
@@ -1010,7 +1613,22 @@ static int open_spools(const char *directory, const char *binding, Worker worker
 static int open_workers(Runtime *runtime, Worker workers[JOB_COUNT], json_object *mail,
                         json_object *wechat, BridgeError *error)
 {
-    for (unsigned job = 0; job < JOB_COUNT; job++) {
+    json_object *sender = NULL;
+    if (json_object_object_get_ex(mail, "sender_only", &sender)) {
+        if (!json_object_is_type(sender, json_type_boolean))
+            return bridge_error(error, "Gmail", 0, 0, "invalid sender_only");
+        runtime->sender_only = json_object_get_boolean(sender);
+    }
+    json_object *quota = NULL;
+    runtime->quota_limit = QUOTA_PER_MINUTE;
+    if (json_object_object_get_ex(mail, "quota_per_minute", &quota)) {
+        if (!json_object_is_type(quota, json_type_int) || json_object_get_int64(quota) <= 0)
+            return bridge_error(error, "Gmail", 0, 0, "invalid quota_per_minute");
+        runtime->quota_limit = json_object_get_uint64(quota);
+    }
+    workers[LISTEN].runtime = runtime;
+    workers[LISTEN].job = LISTEN;
+    for (unsigned job = 0; job < LISTEN; job++) {
         Worker *worker = &workers[job];
         worker->runtime = runtime;
         worker->job = (enum Job)job;
@@ -1018,6 +1636,7 @@ static int open_workers(Runtime *runtime, Worker workers[JOB_COUNT], json_object
             worker->gmail = gmail_open(mail, error);
             if (!worker->gmail)
                 return -1;
+            gmail_use_quota(worker->gmail, before_request, worker);
         }
         if (job != COLLECT) {
             worker->wechat = wechat_open(wechat, error);
@@ -1043,8 +1662,8 @@ static int bridge(const char *directory)
         return -1;
     }
 
-    json_object *mail_config = read_config(directory, "gmail.json");
-    json_object *wechat_config = read_config(directory, "wechat.json");
+    json_object *mail_config = read_config(directory, "gmail.json", NULL);
+    json_object *wechat_config = read_config(directory, "wechat.json", NULL);
     if (!mail_config || !wechat_config) {
         bridge_error(&error, "授权", 0, 0, "无法读取 Gmail 或微信授权文件");
         goto done;
@@ -1058,6 +1677,15 @@ static int bridge(const char *directory)
     }
 
     Gmail *gmail = workers[SUBMIT].gmail;
+    int missing = 0;
+    json_object *key = read_config(directory, "pubsub.json", &missing);
+    if (!missing) {
+        BridgeError setup_error = {0};
+        runtime.subscriber = pubsub_open(key, gmail_account(gmail), cache.handle, &setup_error);
+        if (!runtime.subscriber)
+            log_error(&runtime, &setup_error);
+    }
+    json_object_put(key);
     WeChat *wechat = workers[RECEIVE].wechat;
     char binding[65], transport[65], db_name[46];
     if (store_binding(gmail_account(gmail), gmail_dotmail(gmail), wechat_owner(wechat), binding) < 0 ||
@@ -1067,8 +1695,10 @@ static int bridge(const char *directory)
     }
     snprintf(db_name, sizeof db_name, "bridge-%.24s.sqlite3", binding);
     database = path_in(directory, db_name);
+    int64_t started_ms = unix_ms();
     if (!database || store_open(&store, database) < 0 ||
-        store_initialize(&store, transport, unix_ms()) < 0 || store_release_stages(&store) < 0) {
+        store_initialize(&store, transport, started_ms) < 0 || store_release_stages(&store) < 0 ||
+        restore_mail_window(&runtime, &store) < 0 || restore_scope(&workers[COLLECT], &store, started_ms) < 0) {
         log_store(&runtime, &store);
         goto done;
     }
@@ -1088,6 +1718,7 @@ done:
             wechat_close(workers[i].wechat);
         spool_pool_close(workers[i].spool);
     }
+    pubsub_close(runtime.subscriber);
     close_cache(&cache);
     json_object_put(mail_config);
     json_object_put(wechat_config);

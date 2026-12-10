@@ -13,7 +13,7 @@ CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -Wformat=2 -Wshadow -Wstrict-prototy
 LDFLAGS += -pie -Wl,-z,relro,-z,now,-z,noexecstack
 LDLIBS += $(LIB_LDLIBS) -pthread
 
-BRIDGE_OBJECTS := $(addprefix $(BUILD_DIR)/,runtime.o store.o spool.o gmail.o)
+BRIDGE_OBJECTS := $(addprefix $(BUILD_DIR)/,runtime.o store.o spool.o gmail.o pubsub.o)
 ILINK_OBJECTS := $(addprefix $(BUILD_DIR)/,common.o wechat.o)
 ILINK := $(BUILD_DIR)/libwechat-ilink.a
 TARGET := $(BUILD_DIR)/wechat-dots-bridge

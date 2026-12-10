@@ -11,11 +11,55 @@ make
 
 数据目录使用 Python 版首次授权生成的 `gmail.json`、`wechat.json` 和 SQLite 数据库。切换运行器时先停止原进程，让新的运行器接续同一个数据目录。
 
+沿用仓库的 systemd 服务时，将可执行文件安装为 `/opt/wechat-dots-bridge/wechat-dots-bridge`，用 `sudo systemctl edit wechat-dots-bridge.service` 添加以下覆盖配置。
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/opt/wechat-dots-bridge/wechat-dots-bridge --data-dir /var/lib/wechat-dots-bridge run
+```
+
+执行 `sudo systemctl restart wechat-dots-bridge.service` 后，使用 `systemctl status wechat-dots-bridge.service` 检查进程，使用 `sudo tail /var/log/wechat-dots-bridge/bridge.log` 查看收信状态。
+
 每个文件方向共享 1,000,000 字节缓存。尺寸已知的小附件优先用这块内存。大附件、尺寸未知的附件或缓存不足时，文件数据按块写入数据目录里的私有暂存目录。正文在 2,048 字节热缓冲之外仍在内存里扩容。
 
 首次收信已经取得较大的内嵌附件时，程序直接用该副本完成本地暂存。中断后，下次从源重新读取并逐块核对已保存的前缀。完整暂存可以直接重用。只有确认转发成功，或确认源文件已不可获取时才清理源暂存。小附件在程序收到失败时才持久化，进程被强制中止会丢失尚在内存里的部分。暂存空间随数据目录一起保管。
 
-微信收件、Gmail 发信、Gmail 收件与微信回信各在线程中工作。Gmail 发信线程启动时核对账号，并在空闲期间按 OAuth 到期时间提前续期。Gmail 平时每八秒查新邮件，确认发信时立即查一次，随后两分钟内每两秒检查。可信的本机通知进程可通过 `SIGUSR1` 触发即时检查。
+微信收件、Gmail 发信、Gmail 收件与微信回信各在线程中工作。Gmail 发信线程启动时核对账号，并在空闲期间提前续期。
+
+## Gmail 实时回信
+
+在 Gmail OAuth 客户端所属的 Google Cloud 项目里创建主题、订阅和专用服务账号。下面的命令可在有项目管理权限的电脑上运行。
+
+```sh
+PROJECT=your-google-cloud-project-id
+SUBSCRIBER="wechat-dots-reader@${PROJECT}.iam.gserviceaccount.com"
+gcloud services enable gmail.googleapis.com pubsub.googleapis.com iam.googleapis.com --project="$PROJECT"
+gcloud pubsub topics create wechat-dots-gmail --project="$PROJECT"
+gcloud pubsub topics add-iam-policy-binding wechat-dots-gmail --project="$PROJECT" \
+  --member=serviceAccount:gmail-api-push@system.gserviceaccount.com --role=roles/pubsub.publisher
+gcloud pubsub subscriptions create wechat-dots-gmail-bridge --topic=wechat-dots-gmail \
+  --ack-deadline=60 --project="$PROJECT"
+gcloud iam service-accounts create wechat-dots-reader --project="$PROJECT"
+gcloud pubsub subscriptions add-iam-policy-binding wechat-dots-gmail-bridge --project="$PROJECT" \
+  --member="serviceAccount:$SUBSCRIBER" --role=roles/pubsub.subscriber
+umask 077
+gcloud iam service-accounts keys create ./pubsub.json --iam-account="$SUBSCRIBER" --project="$PROJECT"
+```
+
+将生成的 `pubsub.json` 私下安装到服务的数据目录，与 `gmail.json` 同目录，所属用户为桥接服务、权限为 `0600`。重启 C 进程后会自动登记 Gmail watch。日志出现「首批通知已同步并确认」表示订阅已收到通知并完成邮箱同步。密钥文件应保存在仓库外。
+
+若只想监控 Dots，在 Gmail 设置中创建专用标签和筛选器，将来自指定完整 Dotmail 地址的邮件自动加上该标签。在私有 `gmail.json` 中把 `label_id` 设为 [Gmail 标签 ID](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.labels/list)，重启后检查「已核验专用收件标签」。程序会同时限定推送、增量读取和补查范围，仍逐封核验发件人、收件人及邮件认证。旧库首次切换会按指定发件人补一次切换前的漏信。发信结果不明时仅按原邮件标识查发件箱。
+
+尚未创建筛选器时，可在私有 `gmail.json` 里设 `"sender_only": true`，只按配置的完整发件地址搜索。此时推送只唤醒搜索，程序不会枚举其他邮件。搜索结果可能有索引延迟，程序保留一小时重叠区间，并每十分钟从桥接起点按同一发件人核对。切换到标签模式时移除 `sender_only` 并填写 `label_id`。
+
+重新授权可能覆盖 `gmail.json`，请保留收件设置。同一数据库会记住已验证的标签或发件人模式，标签失效时等待修复。没有收件设置也没有历史选择时兼容原来的收件模式。
+
+程序通过出站 HTTPS 长请求接收通知，自动归档的回信也可处理。历史游标和待投递队列写入 SQLite 后才确认通知。首次登记或历史游标失效时，在当前范围内按 Gmail 收件时间从新到旧分页重建，再补上重建期间的变动。[Gmail 邮件排序](https://developers.google.com/workspace/gmail/api/guides/list-messages) · [Gmail 同步指南](https://developers.google.com/workspace/gmail/api/guides/sync)
+
+watch 每天续订。推送到达立即查收，平时每秒核对一次，每十分钟补查一次。Gmail 确认发信后立即查收，此后两分钟每 100 毫秒查一次。收到最近发信后的有效回信（含纯附件）或到期后恢复每秒一次。再次发信会重计两分钟。重启和发件箱核对仅恢复剩余时间。请求串行执行，实际频率受 Gmail 响应时间影响。未配置推送时按同样节奏查收。可用 `SIGUSR1` 立即触发同步。[Gmail 推送通知](https://developers.google.com/workspace/gmail/api/guides/push) · [Pub/Sub 拉取订阅](https://cloud.google.com/pubsub/docs/pull)
+
+进程按 [Gmail REST 配额](https://developers.google.com/workspace/gmail/api/guides/quotas) 估算各线程最近一分钟的请求成本，包含分页和失败重试。默认每分钟 6,000 单位，私有 `gmail.json` 中可用正整数 `quota_per_minute` 覆盖为实际额度。单页增量核对平时约 120 单位/分钟，快查约 1,200，发件人搜索对应为 300 和 3,000。额度紧张时先放慢空闲检查，优先保障快查和收发，额度释放后自动恢复。低于 100 单位时无法登记 watch 或发信。日志记录实际同步频率和本进程估算量，其他客户端消耗及重启前用量由 Google 限流响应、`Retry-After` 和退避处理。
 
 微信使用腾讯 iLink 长轮询。Gmail 使用授权邮箱的 Gmail API。 [腾讯 iLink 协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md) · [Gmail API](https://developers.google.com/workspace/gmail/api/reference/rest)
 
