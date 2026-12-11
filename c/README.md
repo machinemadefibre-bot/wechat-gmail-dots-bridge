@@ -21,7 +21,7 @@ ExecStart=/opt/wechat-dots-bridge/wechat-dots-bridge --data-dir /var/lib/wechat-
 
 使用 `systemctl status wechat-dots-bridge.service` 检查进程，使用 `sudo journalctl -u wechat-dots-bridge.service -f` 查看服务日志。
 
-每个文件方向共享 1,000,000 字节缓存。尺寸已知的小附件优先用这块内存。大附件、尺寸未知的附件或缓存不足时，文件数据按块写入数据目录里的私有暂存目录。正文在 2,048 字节热缓冲之外仍在内存里扩容。
+处理附件的线程分别使用一个内存缓存池，每池按需分配，容量为 1,000,000 字节。尺寸已知的小附件优先使用对应池中的空间。大附件、尺寸未知的附件或缓存不足时，文件数据按块写入数据目录里的私有暂存目录。正文在 2,048 字节热缓冲之外仍在内存里扩容。
 
 首次收信已经取得较大的内嵌附件时，程序直接用该副本完成本地暂存。中断后，下次从源重新读取并逐块核对已保存的前缀。完整暂存可以直接重用。只有确认转发成功，或确认源文件已不可获取时才清理源暂存。小附件在程序收到失败时才持久化，进程被强制中止会丢失尚在内存里的部分。暂存空间随数据目录一起保管。
 
@@ -68,17 +68,17 @@ IMAP 使用 UIDVALIDITY 和 UID 保存扫描进度，待发回信及附件信息
 
 `token_file` 默认是数据目录内的 `mail-oauth2.json`，相对路径以数据目录为起点。文件和相邻的锁、恢复记录由服务账号保管，令牌文件权限设为 `0600`。部署时将它与 `mail.json`、`wechat.json` 一起安装到私有数据目录并设置同一服务账号所有权。
 
-使用默认文件名时，在授权电脑上把令牌文件复制到已准备的服务器暂存目录。`SERVER` 和 `BRIDGE_DATA_DIR` 使用项目安装步骤中设置的值。
+使用默认文件名时，在授权电脑上把令牌文件复制到已准备的服务器暂存目录。`SERVER`、`BRIDGE_DATA_DIR` 和 `BRIDGE_STAGE` 使用项目安装步骤中设置的值。Windows PowerShell 命令见[项目安装步骤](../readme.md#3-部署到-ubuntu-服务器)。
 
 ```sh
-scp "$BRIDGE_DATA_DIR/mail-oauth2.json" "$SERVER:bridge-private/"
+scp "$BRIDGE_DATA_DIR/mail-oauth2.json" "${SERVER}:${BRIDGE_STAGE:?}/"
 ```
 
-在服务器上、首次启动服务前安装该文件。确认服务正常后，可以删除暂存目录中的副本。
+在服务器上、首次启动服务前安装该文件。安装会替换服务器上的同名文件，现有令牌可能已经轮换，请按需预先保管。确认服务正常后，可以删除暂存目录中的副本。
 
 ```sh
 sudo install -m 0600 -o wechat-dots-bridge -g wechat-dots-bridge \
-  "$HOME/bridge-private/mail-oauth2.json" /var/lib/wechat-dots-bridge/
+  "$HOME/${BRIDGE_STAGE:?}/mail-oauth2.json" /var/lib/wechat-dots-bridge/
 ```
 
 程序复用未到刷新时间的访问令牌，通过文件锁串行刷新，保存服务商返回的轮换刷新令牌。访问令牌和恢复记录绑定来源账号、两端认证用户名、主机、端口、TLS 方式，以及 OAuth 令牌端点、客户端和权限范围。认证拒绝会使被拒的令牌失效并重新获取。服务商未返回有效期时，在认证拒绝后刷新。
@@ -131,7 +131,7 @@ SUBSCRIBER="wechat-dots-reader@${PROJECT}.iam.gserviceaccount.com"
 umask 077
 mkdir -p "$HOME/.local/share/wechat-dots-bridge"
 chmod 700 "$HOME/.local/share/wechat-dots-bridge"
-cd "$HOME/.local/share/wechat-dots-bridge"
+PUBSUB_KEY_DIR="$(mktemp -d "$HOME/.local/share/wechat-dots-bridge/.pubsub-key.XXXXXXXX")"
 gcloud services enable gmail.googleapis.com pubsub.googleapis.com iam.googleapis.com --project="$PROJECT"
 gcloud pubsub topics create wechat-dots-gmail --project="$PROJECT"
 gcloud pubsub topics add-iam-policy-binding wechat-dots-gmail --project="$PROJECT" \
@@ -142,22 +142,27 @@ gcloud iam service-accounts create wechat-dots-reader --project="$PROJECT"
 gcloud pubsub subscriptions add-iam-policy-binding wechat-dots-gmail-bridge --project="$PROJECT" \
   --member="serviceAccount:$SUBSCRIBER" --role=roles/pubsub.subscriber
 umask 077
-gcloud iam service-accounts keys create ./pubsub.json --iam-account="$SUBSCRIBER" --project="$PROJECT"
+gcloud iam service-accounts keys create "${PUBSUB_KEY_DIR:?}/pubsub.json" --iam-account="$SUBSCRIBER" --project="$PROJECT"
 ```
 
-从生成密钥的电脑将文件复制到服务器。将示例服务器地址替换为自己的地址。
+从生成密钥的电脑将文件复制到服务器。将示例服务器地址替换为自己的地址。命令会为本次安装创建独立的私有暂存目录，并进入服务器。
 
 ```sh
 SERVER=user@server.example
-ssh "$SERVER" 'umask 077; mkdir -p "$HOME/bridge-private" && chmod 700 "$HOME/bridge-private"'
-scp "$HOME/.local/share/wechat-dots-bridge/pubsub.json" "$SERVER:bridge-private/"
+PUBSUB_STAGE="$(ssh "$SERVER" 'umask 077; mktemp -d .wechat-dots-pubsub.XXXXXXXX')"
+if ! printf '%s\n' "$PUBSUB_STAGE" | grep -Eq '^\.wechat-dots-pubsub\.[A-Za-z0-9]{8}$'; then
+  printf '%s\n' '无法创建服务器暂存目录。'
+  PUBSUB_STAGE=
+fi
+scp "${PUBSUB_KEY_DIR:?}/pubsub.json" "${SERVER}:${PUBSUB_STAGE:?}/"
+ssh -t "$SERVER" "PUBSUB_STAGE=${PUBSUB_STAGE:?}" bash -i
 ```
 
-在服务器上将密钥安装到服务的数据目录，然后重启服务。
+在服务器上将密钥安装到服务的数据目录，然后重启服务。安装会替换已有的同名 `pubsub.json`，请按需预先保管。
 
 ```sh
 sudo install -m 0600 -o wechat-dots-bridge -g wechat-dots-bridge \
-  "$HOME/bridge-private/pubsub.json" /var/lib/wechat-dots-bridge/
+  "$HOME/${PUBSUB_STAGE:?}/pubsub.json" /var/lib/wechat-dots-bridge/
 sudo systemctl restart wechat-dots-bridge.service
 sudo systemctl status wechat-dots-bridge.service
 ```
@@ -165,7 +170,8 @@ sudo systemctl status wechat-dots-bridge.service
 确认服务正常启动后，可以删除服务器暂存目录中的密钥副本并查看日志。
 
 ```sh
-rm -- "$HOME/bridge-private/pubsub.json"
+rm -- "$HOME/${PUBSUB_STAGE:?}/pubsub.json"
+rmdir -- "$HOME/${PUBSUB_STAGE:?}"
 sudo journalctl -u wechat-dots-bridge.service -f
 ```
 
