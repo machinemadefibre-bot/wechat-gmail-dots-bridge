@@ -755,25 +755,39 @@ static int append_date(Bytes *mail)
                          utc.tm_year + 1900, utc.tm_hour, utc.tm_min, utc.tm_sec);
 }
 
-enum { mime_line_input = 57, mime_line_width = 76 };
+enum { mime_line_input = 57 };
 static const char mime_boundary[] = "wechat-dots-bridge-parts";
+
+static int base64_wire_size(size_t input, size_t *output)
+{
+    size_t groups = input / 3 + (input % 3 != 0);
+    size_t rows = input / mime_line_input + (input % mime_line_input != 0);
+    if (groups > (SIZE_MAX - rows * 2) / 4)
+        return -1;
+    *output = groups * 4 + rows * 2;
+    return 0;
+}
 
 static int append_base64_lines(Bytes *mail, const uint8_t *data, size_t remaining)
 {
-    /* Encode several whole MIME lines per pass without a second full copy of a file. */
-    enum { batch = mime_line_input * 32 };
-    unsigned char encoded[(batch / 3) * 4 + 1];
+    if (!remaining)
+        return 0;
+    size_t wire;
+    if (base64_wire_size(remaining, &wire) || wire > SIZE_MAX - mail->len ||
+        bytes_reserve(mail, mail->len + wire))
+        return -1;
+    uint8_t *output = mail->data + mail->len;
+    /* Encode straight into the destination. CR replaces EVP's per-line NUL. */
     while (remaining) {
-        size_t length = remaining < batch ? remaining : batch;
-        int count = EVP_EncodeBlock(encoded, data, (int)length);
-        for (int i = 0; i < count; i += mime_line_width) {
-            size_t row = (size_t)(count - i < mime_line_width ? count - i : mime_line_width);
-            if (bytes_append(mail, encoded + i, row) || append_string(mail, "\r\n"))
-                return -1;
-        }
+        size_t length = remaining < mime_line_input ? remaining : mime_line_input;
+        output += EVP_EncodeBlock(output, data, (int)length);
+        *output++ = '\r';
+        *output++ = '\n';
         data += length;
         remaining -= length;
     }
+    *output = 0;
+    mail->len += wire;
     return 0;
 }
 
@@ -974,10 +988,8 @@ static int prepare_mime_stream(Gmail *gmail, const char *task_id, const char *te
             return -1;
         piece->source = files[i].source;
         piece->length = spool_length(piece->source);
-        size_t groups = piece->length / 3 + (piece->length % 3 != 0);
-        size_t rows = piece->length / mime_line_input + (piece->length % mime_line_input != 0);
-        if (groups > SIZE_MAX / 4 || rows > SIZE_MAX / 2 ||
-            add_wire_size(&stream->length, groups * 4) || add_wire_size(&stream->length, rows * 2))
+        size_t wire;
+        if (base64_wire_size(piece->length, &wire) || add_wire_size(&stream->length, wire))
             return -1;
     }
     for (size_t i = 0; i < stream->count; i++) {
@@ -1749,7 +1761,6 @@ typedef struct {
     unsigned unicode_left;
     unsigned unicode;
     size_t size;
-    size_t decoded;
     unsigned bits;
     unsigned padding;
     unsigned carry;
@@ -1807,19 +1818,6 @@ static int media_json_character(AttachmentMedia *media, uint8_t input, uint8_t *
     return 1;
 }
 
-static int media_base64_digit(uint8_t c)
-{
-    if (c >= 'A' && c <= 'Z')
-        return c - 'A';
-    if (c >= 'a' && c <= 'z')
-        return c - 'a' + 26;
-    if (c >= '0' && c <= '9')
-        return c - '0' + 52;
-    if (c == '-' || c == '+')
-        return 62;
-    return c == '_' || c == '/' ? 63 : -1;
-}
-
 static int flush_media(AttachmentMedia *media, BridgeError *error)
 {
     size_t length = media->used;
@@ -1833,18 +1831,15 @@ static int decode_media_digit(AttachmentMedia *media, uint8_t c, BridgeError *er
         if (++media->padding <= 2)
             return 0;
     } else {
-        int digit = media_base64_digit(c);
+        int digit = base64_digit(c);
         if (digit >= 0 && !media->padding) {
             media->carry = (media->carry << 6) | (unsigned)digit;
             media->bits += 6;
             if (media->bits < 8)
                 return 0;
-            if (media->decoded == SIZE_MAX)
-                return bridge_error(error, "Gmail", 0, 0, "attachment length overflows");
             media->bits -= 8;
             media->output[media->used++] = (uint8_t)(media->carry >> media->bits);
             media->carry &= (1u << media->bits) - 1;
-            media->decoded++;
             if (media->used == sizeof(media->output))
                 return flush_media(media, error);
             return 0;
@@ -1961,11 +1956,28 @@ static int receive_attachment_media(void *context, const uint8_t *data, size_t l
 {
     AttachmentMedia *media = context;
     int status = 0;
-    for (size_t i = 0; !status && i < length; i++) {
+    for (size_t i = 0; !status && i < length;) {
+        /* Only whole plain quartets bypass the JSON and partial-sextet states.
+           The first escape, quote, padding or bad byte returns to the parser. */
+        if (media->state == media_data &&
+            !(media->bits | media->padding | media->escape | media->unicode_left)) {
+            size_t available = (length - i) / 4;
+            size_t capacity = (sizeof(media->output) - media->used) / 3;
+            size_t groups = base64_decode_groups(data + i, available < capacity ? available : capacity,
+                                                 media->output + media->used);
+            if (groups) {
+                i += groups * 4;
+                media->used += groups * 3;
+                if (sizeof(media->output) - media->used < 3 && flush_media(media, error))
+                    return -1;
+                continue;
+            }
+        }
         if (media->state == media_key || media->state == media_data)
             status = parse_media_string(media, data[i], error);
         else if (parse_media_punctuation(media, data[i]))
             status = bridge_error(error, "Gmail", 0, 0, "invalid attachment JSON object");
+        i++;
     }
     if (flush_media(media, error))
         return -1;
@@ -1978,8 +1990,9 @@ static int finish_attachment_media(AttachmentMedia *media, int size_known, size_
     if (media->state != media_done || (!(media->seen & member_data) &&
         (!(media->seen & member_size) || media->size != 0)))
         return bridge_error(error, "Gmail", 0, 0, "attachment response incomplete");
-    if (((media->seen & member_size) && media->size != media->decoded) ||
-        (size_known && declared_size != media->decoded))
+    size_t decoded = spool_length(media->file);
+    if (((media->seen & member_size) && media->size != decoded) ||
+        (size_known && declared_size != decoded))
         return bridge_error(error, "Gmail", 0, 0, "attachment length differs");
     return spool_seal(media->file, error);
 }
@@ -2312,7 +2325,7 @@ static int load_original_message(Gmail *gmail, const char *id, Reply *reply, Byt
         spool_close(spool);
         return 0;
     }
-    if (!status && !media.decoded)
+    if (!status && !spool_length(spool))
         status = bridge_error(error, "Gmail", 0, 0, "empty original message");
     if (status || finish_attachment_media(&media, 0, 0, error) ||
         spool_read_view(spool, &reply->raw_view, error)) {

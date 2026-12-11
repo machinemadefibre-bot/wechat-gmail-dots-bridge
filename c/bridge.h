@@ -50,7 +50,13 @@ typedef struct {
 
 /* Owned outputs are initially zeroed; release them with the matching clear function. */
 int bytes_append(Bytes *bytes, const void *source, size_t size);
+/* Reserve room for size payload bytes and their trailing NUL, preserving len. */
+int bytes_reserve(Bytes *bytes, size_t size);
 int bytes_base64_encode(const void *data, size_t len, int url_safe, int padded, Bytes *dest);
+/* Consume up to groups complete quartets, stopping before any non-alphabet byte.
+   The caller provides 4 * groups input bytes and space for 3 * groups output bytes. */
+size_t base64_decode_groups(const uint8_t *input, size_t groups, uint8_t *output);
+int base64_digit(uint8_t byte);
 /* Decoders return -1 for malformed input and DECODE_NO_MEMORY for a retryable allocation failure. */
 enum { DECODE_NO_MEMORY = -2 };
 int bytes_base64_decode(const char *text, size_t len, Bytes *dest);

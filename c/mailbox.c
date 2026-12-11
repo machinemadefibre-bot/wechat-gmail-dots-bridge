@@ -550,7 +550,10 @@ static int authenticate_oauth2(Mailbox *mailbox)
             }
         } else {
             struct mailimap_response *response = NULL;
-            rc = mailimap_parse_response(session, &response);
+            struct mailimap_response *parsed = NULL;
+            rc = mailimap_parse_response(session, &parsed);
+            if (!rc)
+                response = parsed;
             if (!rc) {
                 int accepted = response && response->rsp_resp_done &&
                     response->rsp_resp_done->rsp_type == MAILIMAP_RESP_DONE_TYPE_TAGGED &&
@@ -605,7 +608,7 @@ static int connect_imap(Mailbox *mailbox, BridgeError *error)
     pthread_mutex_unlock(&mailbox->interrupt_mutex);
     struct mailimap_capability_data *capabilities = NULL;
     status = mailimap_capability(session, &capabilities);
-    if (capabilities)
+    if (!status && capabilities)
         mailimap_capability_data_free(capabilities);
     if (imap_result(mailbox, status, error))
         return -1;
@@ -625,7 +628,7 @@ static int connect_imap(Mailbox *mailbox, BridgeError *error)
     }
     capabilities = NULL;
     status = mailimap_capability(session, &capabilities);
-    if (capabilities)
+    if (!status && capabilities)
         mailimap_capability_data_free(capabilities);
     return imap_result(mailbox, status, error);
 }
@@ -710,7 +713,7 @@ static int begin_idle(Mailbox *mailbox, int *notified, BridgeError *error)
             status = mailimap_continue_req_parse(session->imap_stream, session->imap_stream_buffer,
                                                   context, &index, &continuation,
                                                   session->imap_progr_rate, session->imap_progr_fun);
-            if (continuation)
+            if (!status && continuation)
                 mailimap_continue_req_free(continuation);
             break;
         }
@@ -734,7 +737,10 @@ static int finish_idle(Mailbox *mailbox, int prefetched, int already_notified, B
         (line[5] == ' ' || line[5] == '\r' || line[5] == '\n' || !line[5]))
         return imap_result(mailbox, MAILIMAP_ERROR_FATAL, error);
     struct mailimap_response *response = NULL;
-    int status = mailimap_parse_response(session, &response);
+    struct mailimap_response *parsed = NULL;
+    int status = mailimap_parse_response(session, &parsed);
+    if (!status)
+        response = parsed;
     if (!status) {
         int additional = 0;
         for (clistiter *entry = response->rsp_cont_req_or_resp_data_list
@@ -873,8 +879,15 @@ static int fetch_metadata(Mailbox *mailbox, uint32_t uid, Metadata *metadata, Br
              add_fetch(type, mailimap_fetch_att_new_internaldate()) ||
              add_fetch(type, mailimap_fetch_att_new_rfc822_size());
     }
-    if (!rc)
-        rc = imap_result(mailbox, mailimap_uid_fetch(mailbox->imap, set, type, &result), error);
+    if (!rc) {
+        clist *received = NULL;
+        int status = mailimap_uid_fetch(mailbox->imap, set, type, &received);
+        /* libEtPan can leave a freed output pointer on failure. Ownership is
+           transferred only by a successful call. */
+        if (!status)
+            result = received;
+        rc = imap_result(mailbox, status, error);
+    }
     for (clistiter *row = result ? clist_begin(result) : NULL; !rc && row; row = clist_next(row)) {
         struct mailimap_msg_att *message = clist_content(row);
         Metadata current = {0};
@@ -1159,7 +1172,10 @@ static Spool *fetch_original(Mailbox *mailbox, uint32_t validity, uint32_t uid,
         rc = fail(error, "cannot initialize original message digest");
     if (!rc) {
         mailimap_set_msg_body_handler(mailbox->imap, receive_literal, &download);
-        int status = mailimap_uid_fetch(mailbox->imap, set, type, &result);
+        clist *received = NULL;
+        int status = mailimap_uid_fetch(mailbox->imap, set, type, &received);
+        if (!status)
+            result = received;
         if (mailbox->imap)
             mailimap_set_msg_body_handler(mailbox->imap, NULL, NULL);
         rc = imap_result(mailbox, status, error);
@@ -1289,8 +1305,12 @@ static int search_mail(Mailbox *mailbox, uint32_t after, const char *message_id,
                 filter = NULL;
         }
     }
-    if (!rc)
-        rc = imap_result(mailbox, mailimap_uid_search(mailbox->imap, NULL, keys, result), error);
+    if (!rc) {
+        /* SEARCH detaches its result before checking the tagged response.
+           The caller owns any returned list, including on NO or BAD. */
+        int status = mailimap_uid_search(mailbox->imap, NULL, keys, result);
+        rc = imap_result(mailbox, status, error);
+    }
     if (uids)
         mailimap_search_key_free(uids);
     if (filter)

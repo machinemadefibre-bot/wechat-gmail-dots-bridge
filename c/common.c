@@ -10,7 +10,7 @@
 
 static atomic_int interrupted;
 
-static int reserve(Bytes *bytes, size_t size)
+int bytes_reserve(Bytes *bytes, size_t size)
 {
     if (size < bytes->cap)
         return 0;
@@ -41,7 +41,7 @@ static int reserve(Bytes *bytes, size_t size)
 
 int bytes_append(Bytes *bytes, const void *source, size_t size)
 {
-    if ((size && !source) || size > SIZE_MAX - bytes->len || reserve(bytes, bytes->len + size) < 0)
+    if ((size && !source) || size > SIZE_MAX - bytes->len || bytes_reserve(bytes, bytes->len + size) < 0)
         return -1;
     if (size)
         memcpy(bytes->data + bytes->len, source, size);
@@ -76,7 +76,7 @@ int bytes_base64_encode(const void *data, size_t len, int url_safe, int padded, 
     size_t groups = len / 3;
     size_t remaining = len % 3;
     size_t tail = remaining ? (padded ? 4 : remaining + 1) : 0;
-    if (groups > (SIZE_MAX - tail) / 4 || reserve(dest, groups * 4 + tail) < 0)
+    if (groups > (SIZE_MAX - tail) / 4 || bytes_reserve(dest, groups * 4 + tail) < 0)
         return -1;
     const uint8_t *input = data;
     uint8_t *output = dest->data;
@@ -117,27 +117,39 @@ static const uint8_t base64_value[256] = {
     ['8'] = 61, ['9'] = 62, ['+'] = 63, ['/'] = 64, ['-'] = 63, ['_'] = 64
 };
 
-int bytes_base64_decode(const char *text, size_t len, Bytes *dest)
+int base64_digit(uint8_t byte)
 {
-    if (reserve(dest, (len / 4) * 3 + 3) < 0)
-        return DECODE_NO_MEMORY;
-    const uint8_t *input = (const uint8_t *)text;
-    uint8_t *output = dest->data;
-    size_t offset = 0;
-    /* Complete groups have no carries across iterations or whitespace handling. */
-    while (len - offset >= 4) {
-        uint32_t a = base64_value[input[offset]] - 1u;
-        uint32_t b = base64_value[input[offset + 1]] - 1u;
-        uint32_t c = base64_value[input[offset + 2]] - 1u;
-        uint32_t d = base64_value[input[offset + 3]] - 1u;
+    return (int)base64_value[byte] - 1;
+}
+
+size_t base64_decode_groups(const uint8_t *input, size_t groups, uint8_t *output)
+{
+    size_t done = 0;
+    while (done < groups) {
+        uint32_t a = base64_value[input[0]] - 1u;
+        uint32_t b = base64_value[input[1]] - 1u;
+        uint32_t c = base64_value[input[2]] - 1u;
+        uint32_t d = base64_value[input[3]] - 1u;
         if ((a | b | c | d) > 63u)
             break;
         uint32_t value = (a << 18) | (b << 12) | (c << 6) | d;
         *output++ = (uint8_t)(value >> 16);
         *output++ = (uint8_t)(value >> 8);
         *output++ = (uint8_t)value;
-        offset += 4;
+        input += 4;
+        done++;
     }
+    return done;
+}
+
+int bytes_base64_decode(const char *text, size_t len, Bytes *dest)
+{
+    if (bytes_reserve(dest, (len / 4) * 3 + 3) < 0)
+        return DECODE_NO_MEMORY;
+    const uint8_t *input = (const uint8_t *)text;
+    size_t groups = base64_decode_groups(input, len / 4, dest->data);
+    uint8_t *output = dest->data + groups * 3;
+    size_t offset = groups * 4;
     size_t count = offset;
     unsigned bits = 0, value = 0, padding = 0;
     for (size_t i = offset; i < len; i++) {
